@@ -23,6 +23,7 @@
 | Reality SNI | 按 VPS 出口地区、分类或自定义列表扫描；每台机器独立验证 TLS 1.3、X25519、证书与 HTTP/2 |
 | 证书与隧道 | 自签或 ACME 证书、Cloudflare DNS 验证、Argo 隧道及续期管理 |
 | 集中管理 | 查看、更新、诊断、备份与卸载；通过 schema 1 适配器接入 KNS |
+| 可选 LXC 分流 | [YouTube IPv6、其他 IPv4 脚本](tools/youtube-v6-split/README.md)，在用户自己的 LXC 中执行，不改宿主机 |
 
 ```mermaid
 flowchart LR
