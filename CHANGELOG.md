@@ -2,6 +2,13 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.13] - 2026-12-12
+
+- Add five outbound presets: default, prefer IPv4, prefer IPv6, IPv4 with YouTube over IPv6, and the reverse split; retain the existing IPv4-only and IPv6-only choices.
+- Configure a system DNS resolver or a custom UDP/53 IPv4/IPv6 upstream from the menu and `onebox outbound --dns-server` (Issue #4).
+- Generate version-aware sing-box configuration, validate candidates before replacing the live file, and restore the original resolver settings when returning to default.
+- Preserve existing routing precedence and use a built-in YouTube domain list with no additional daemon, firewall rules, or remote rule-set downloads. Document domain-target and network-family limits.
+
 ## [1.0.12] - 2026-11-20
 
 - Add Hysteria2 UDP port hopping for new and existing standalone nodes through the menu and `onebox hopping` command (Issue #2).

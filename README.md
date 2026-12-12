@@ -20,6 +20,7 @@
 | --- | --- |
 | 节点部署 | 交互式菜单或无交互命令安装 VLESS Reality、Hysteria2、TUIC、AnyTLS、Shadowsocks、Trojan、VMess 与 Argo 节点 |
 | HY2 端口跳跃 | 为新旧 Hysteria2 节点管理 UDP 转发范围，导出多端口链接、Mihomo 和 sing-box 配置 |
+| 出站分流与 DNS | IPv4/IPv6 优先回退、YouTube 独立地址族与自定义 DNS 上游，无额外常驻进程 |
 | Reality SNI | 按 VPS 出口地区、分类或自定义列表扫描；每台机器独立验证 TLS 1.3、X25519、证书与 HTTP/2 |
 | 证书与隧道 | 自签或 ACME 证书、Cloudflare DNS 验证、Argo 隧道及续期管理 |
 | 集中管理 | 查看、更新、诊断、备份与卸载；通过 schema 1 适配器接入 KNS |
@@ -373,7 +374,7 @@ onebox delete --tag reality-1 --yes
 onebox update
 onebox update --version 1.14.3
 onebox update-script
-onebox outbound --strategy ipv4_only   # 也可 ipv6_only、auto
+onebox outbound --strategy prefer_ipv4 --dns-server 8.8.8.8
 onebox bbr                            # 内核不支持或外部配置冲突时返回失败
 onebox --help
 ```
@@ -381,6 +382,37 @@ onebox --help
 安装及更新会显示各阶段的开始、完成或失败状态；内核替换后会从固定安装路径验证能否运行，再报告安装完成。启动或重启后会等待最多 10 秒，确认主进程已监听配置所需的 TCP/UDP 端口。失败时会显示退出码、Bash 版本、系统架构及日志路径。
 
 `update-script` 从本仓库的 `main` 分支下载。`install` 重复运行会保留现有节点；指定版本不会替换已安装内核，替换请使用 `update --version`。
+
+### 出站分流与 DNS（v1.0.13）
+
+运行 `onebox` →「其他管理」→「配置出站」可选择预设和 DNS，也可使用命令行。已有节点无需重装；设置修改共享 sing-box 运行时的 `direct` 出站及默认 DNS 解析。其他自定义出站若未单独指定解析器，其服务器域名也会继承该默认 DNS 与地址族策略；需要独立策略时请为该出站显式设置解析器。
+
+| 配置 | `--strategy` | 行为 |
+| --- | --- | --- |
+| 默认配置 | `auto` | 不指定 DNS 时移除本功能的规则，恢复首次应用预设前的解析设置；没有恢复记录时清除 direct 的地址族策略 |
+| 优先 v4 再走 v6 | `prefer_ipv4` | 解析双栈地址，连接优先 IPv4，内核按连接情况尝试 IPv6 |
+| 优先 v6 再走 v4 | `prefer_ipv6` | 解析双栈地址，连接优先 IPv6，内核按连接情况尝试 IPv4 |
+| 所有 v4，油管 v6 | `ipv4_youtube_ipv6` | 默认域名仅解析 IPv4，YouTube 域名仅解析 IPv6 |
+| 所有 v6，油管 v4 | `ipv6_youtube_ipv4` | 默认域名仅解析 IPv6，YouTube 域名仅解析 IPv4 |
+
+原有 `ipv4_only`、`ipv6_only` 继续支持。`only` 和混合预设不会在指定地址族不可用时自动改走另一族；机器必须具备相应出口。
+
+```sh
+onebox update-script
+onebox outbound --strategy prefer_ipv4 --dns-server 8.8.8.8
+onebox outbound --strategy prefer_ipv6 --dns-server 2606:4700:4700::1111
+onebox outbound --strategy ipv4_youtube_ipv6 --dns-server local
+onebox outbound --strategy ipv6_youtube_ipv4
+onebox outbound --strategy auto
+```
+
+`--dns-server` 接受 `local`（系统 DNS）或单个 IPv4/IPv6 地址，指定 IP 时使用 UDP/53，IPv6 不加方括号；暂不支持 DoH/DoT URL、域名上游或自定义端口。非 `auto` 预设省略该参数时保留上次预设的 DNS，首次默认 `local`。`auto --dns-server IP` 表示使用指定 DNS 但不指定地址族；不带 DNS 的 `auto` 才恢复原设置。
+
+内核 1.12 及以上生成新版 DNS 与 `domain_resolver`，旧版使用 `address` 与 `domain_strategy`。配置先经本机 `sing-box check` 校验，再按事务替换并重启；失败时使用已有事务恢复机制。恢复记录保存在权限为 `0600` 的 `.secrets`，请与 `config.json` 一起备份。应用预设后手工调整同一解析字段，再切回默认会以该恢复记录为准。
+
+YouTube 使用内置域名列表，覆盖 `youtube.com`、`googlevideo.com`、`ytimg.com`、`youtu.be`、`yt.be`、`youtube-nocookie.com`、`youtubekids.com`、YouTube 专用 Google API 域名和 `yt3.googleusercontent.com`；不需要规则集下载、dnsmasq、nftables 或额外守护进程。地区域名和将来新增域名可能需要补充。
+
+这些预设控制**域名解析**，不能将客户端传来的 IPv4/IPv6 目标 IP 转成另一族；YouTube 规则要求目标域名可见，客户端建议保留域名目标。不会自动开启嗅探或修改容器全局网络、`/etc/resolv.conf`。现有路由规则保留在 YouTube 规则之前，自定义出站和 `route.final` 保持其原有优先级，因此已有自定义规则可能覆盖这些预设；已有 `resolve` 规则或旧 inbound 的提前解析策略也可能使出站直接沿用解析结果。它影响 OneBox 代理流量，不会改变 LXC 里所有程序的出口。
 
 `doctor` 汇总程序是否可运行、配置 JSON、主服务和登记隧道的状态，以及配置中引用的 onebox 证书有效期；7 天内到期会提醒。发现异常或缺少检查工具时返回 `1`，不会联网修复或安装依赖。内核完整配置校验仍使用 `onebox check`。`status` 会区分 `not-installed`、`inactive`/`stopped`、`failed`、`active` 等状态。
 

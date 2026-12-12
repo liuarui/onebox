@@ -57,7 +57,7 @@ if [ "$bootstrap_needs_bash" = 1 ]; then
             if [ "$bootstrap_skip_value" = 1 ]; then bootstrap_skip_value=0; continue; fi
             case "$bootstrap_arg" in
                 doctor|status|logs) echo '[错误] 只读查看需要 Bash 4 或更高版本，请先自行安装 Bash。' >&2; exit 3 ;;
-                --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format) bootstrap_skip_value=1 ;;
+                --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--dns-server|--firewall|--lines|--source|--hop-ports|--hop-interval|--format) bootstrap_skip_value=1 ;;
                 -*) ;;
                 *) break ;;
             esac
@@ -110,7 +110,7 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.12"
+ONEBOX_SCRIPT_VERSION="1.0.13"
 KNS_ADAPTER_VERSION="1.8.0"
 DEFAULT_SELF_SNI="www.python.org"
 MENU_RECOVERY_FAILED=76
@@ -419,11 +419,15 @@ upgrade_config_schema() {
 
     if [ "$is_112" -eq 1 ]; then
         filter="$filter |
+          (.dns.servers[]? | select(.tag==\"onebox-outbound-dns\" and has(\"address\"))) |=
+            (if .address == \"local\" then {tag:.tag,type:\"local\"}
+             else {tag:.tag,type:\"udp\",server:(.address | sub(\"^udp://\";\"\") | ltrimstr(\"[\") | rtrimstr(\"]\"))} end) |
           (.route.rules[]? | select(.outbound==\"block\")) |= (del(.outbound) | .action=\"reject\") |
           .outbounds |= map(select(.type!=\"block\")) |
           if (([.outbounds[]? | select(has(\"domain_strategy\") or has(\"domain_resolver\"))] | length) > 0) then
             $JQ_DNS_LOCAL |
-            (.outbounds[] | select(has(\"domain_strategy\"))) |= (.domain_resolver = {\"server\": \"dns-local\", \"strategy\": .domain_strategy} | del(.domain_strategy)) |
+            (any(.dns.servers[]?; .tag==\"onebox-outbound-dns\")) as \$managed_dns |
+            (.outbounds[] | select(has(\"domain_strategy\"))) |= (.domain_resolver = {\"server\": (if \$managed_dns and (.tag==\"direct\" or .tag==\"onebox-youtube\") then \"onebox-outbound-dns\" else \"dns-local\" end), \"strategy\": .domain_strategy} | del(.domain_strategy)) |
             (.outbounds[] | select(has(\"domain_resolver\"))) |= (if (.domain_resolver | type) == \"object\" then (if .domain_resolver.server == null or .domain_resolver.server == \"\" then .domain_resolver.server = \"dns-local\" else . end) else . end)
           else . end"
     fi
@@ -553,7 +557,7 @@ load_secrets() {
     local line key val
     for key in $(compgen -A variable); do
         case "$key" in
-            REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES) unset "$key" || return 1 ;;
+            REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES|OUTBOUND_STATE) unset "$key" || return 1 ;;
             REALITY_PUB_*|ARGO_IP_*|ARGO_DOMAIN_*)
                 [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN)_[0-9]+$ ]] && { unset "$key" || return 1; } ;;
         esac
@@ -565,7 +569,7 @@ load_secrets() {
         key="${BASH_REMATCH[1]}"
         val="${BASH_REMATCH[2]}"
         case "$key" in
-            REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES) ;;
+            REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES|OUTBOUND_STATE) ;;
             *) [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN)_[0-9]+$ ]] || continue ;;
         esac
         printf -v "$key" '%s' "$val" || return 1
@@ -4476,26 +4480,49 @@ config_outbound() {
     while true; do
         ui_clear
         require_config readonly || { pause; return 1; }
-        local current_strategy
+        load_secrets || return 1
+        local current_strategy current_dns
         current_strategy=$(jq -r '.outbounds[] | select(.tag=="direct") | ((if (.domain_resolver | type) == "object" then .domain_resolver.strategy else null end) // .domain_strategy // "auto")' "$CONFIG_FILE" 2>/dev/null)
+        current_dns="现有配置/系统 DNS"
+        if [ -n "${OUTBOUND_STATE:-}" ]; then
+            current_strategy=$(jq -r '.preset' <<< "$OUTBOUND_STATE")
+            current_dns=$(jq -r '.dns' <<< "$OUTBOUND_STATE")
+        fi
         echo -e "选择: 配置出站 IPv4/IPv6 策略"
-        echo -e "当前出站策略: ${GREEN}${current_strategy}${PLAIN}\n"
-        echo -e " 1) 仅 IPv4 出站 (ipv4_only)"
-        echo -e " 2) 仅 IPv6 出站 (ipv6_only)"
-        echo -e " 3) 自动/双栈出站 (auto)"
+        echo -e "当前出站策略: ${GREEN}${current_strategy}${PLAIN}；DNS: ${current_dns}\n"
+        echo -e " 1) 默认配置 (auto，恢复预设前的解析设置)"
+        echo -e " 2) 优先 IPv4，再尝试 IPv6 (prefer_ipv4)"
+        echo -e " 3) 优先 IPv6，再尝试 IPv4 (prefer_ipv6)"
+        echo -e " 4) 默认 IPv4，YouTube IPv6 (ipv4_youtube_ipv6)"
+        echo -e " 5) 默认 IPv6，YouTube IPv4 (ipv6_youtube_ipv4)"
+        echo -e " 6) 仅 IPv4 (ipv4_only)"
+        echo -e " 7) 仅 IPv6 (ipv6_only)"
+        echo -e "\n 策略作用于域名目标；客户端直接传 IP 时不能转换地址族。"
         echo -e " 0) 返回\n"
-        ask "请选择 [0-3]: " out_idx
+        ask "请选择 [0-7]: " out_idx
 
         local strategy=""
         case "$out_idx" in
-            1) strategy="ipv4_only" ;;
-            2) strategy="ipv6_only" ;;
-            3) strategy="auto" ;;
+            1) strategy="auto" ;;
+            2) strategy="prefer_ipv4" ;;
+            3) strategy="prefer_ipv6" ;;
+            4) strategy="ipv4_youtube_ipv6" ;;
+            5) strategy="ipv6_youtube_ipv4" ;;
+            6) strategy="ipv4_only" ;;
+            7) strategy="ipv6_only" ;;
             0) return ;;
             *) echo -e "${RED}[错误] 输入错误!${PLAIN}"; sleep 1; continue ;;
         esac
 
-        if menu_action outbound "$strategy"; then
+        local dns_server=""
+        if [ "$strategy" != auto ]; then
+            ask "DNS 上游 IP（UDP/53；local 为系统 DNS；回车保留，首次默认 local）: " dns_server
+            if ! valid_outbound_dns "$dns_server"; then
+                printf '[错误] DNS 必须为 local 或 IPv4/IPv6 地址。\n' >&2
+                pause; continue
+            fi
+        fi
+        if menu_action outbound "$strategy" "$dns_server"; then
             echo -e "${GREEN}[完成] 出站策略已更新！${PLAIN}"
         fi
         pause
@@ -5467,7 +5494,7 @@ onebox -n 使用上述默认安装。
   update           更新 sing-box 内核（--version latest 或 x.y.z）
   update-script    从项目 GitHub main 分支更新管理脚本
   cert             生成/申请证书（--cert self|real）
-  outbound         设置出站（--strategy auto|ipv4_only|ipv6_only）
+  outbound         设置出站与 DNS（--strategy PRESET [--dns-server local|IP]）
   bbr              启用 BBR+FQ；内核或外部配置不允许时返回失败
   uninstall        卸载，需要 --yes；默认恢复本脚本管理的 BBR
 add 选项:
@@ -5500,6 +5527,13 @@ HY2 端口跳跃（add --protocol hysteria2 或 hopping）:
 链接导出:
   links --tag NAME --format uri|mihomo|sing-box
                                后两项导出 HY2 客户端配置片段（JSON）
+出站预设:
+  --strategy auto|prefer_ipv4|prefer_ipv6|ipv4_youtube_ipv6|ipv6_youtube_ipv4
+             ipv4_only|ipv6_only 仍可使用
+  --dns-server local|IP        系统 DNS 或指定 UDP/53 上游（IPv6 不加方括号）
+                               省略时保留上次预设 DNS，首次使用系统 DNS
+                               auto 不带 DNS 时恢复预设前的解析设置
+                               域名策略不能转换客户端直接传入的 IP
 argo 选项:
   --domain DOMAIN --tunnel-token-file PATH（完整连接器 Token，不是隧道 ID）
   --edge HOST 可选，默认连接自己的隧道域名；也可通过 SB_TUNNEL_TOKEN 提供 Token
@@ -5521,7 +5555,7 @@ parse_cli() {
     CLI_SNI_REGION=all CLI_SNI_REGION_EXPLICIT=0 CLI_SNI_CATEGORIES=all CLI_SNI_HOSTS=""
     CLI_SNI_JOBS=8 CLI_SNI_SAMPLES=3 CLI_SNI_TIMEOUT=5
     CLI_VERSION=latest CLI_VALIDATION=dns CLI_HTTP01_READY=0 CLI_ADDRESS=""
-    CLI_FIREWALL=y CLI_EDGE="" CLI_STRATEGY="" CLI_RESTORE_BBR=1
+    CLI_FIREWALL=y CLI_EDGE="" CLI_STRATEGY="" CLI_DNS_SERVER="" CLI_RESTORE_BBR=1
     CLI_LINES=80 CLI_LOG_SOURCE=service
     CLI_HOP_PORTS="" CLI_HOP_INTERVAL=30 CLI_LINK_FORMAT=uri
     local option value
@@ -5534,7 +5568,7 @@ parse_cli() {
             -y|--yes) ASSUME_YES=1 ;;
             --http01-ready) CLI_HTTP01_READY=1; used_options+=("$option") ;;
             --keep-bbr) CLI_RESTORE_BBR=0; used_options+=("$option") ;;
-            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--firewall|--lines|--source|--hop-ports|--hop-interval|--format)
+            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--dns-server|--firewall|--lines|--source|--hop-ports|--hop-interval|--format)
                 [ "$#" -gt 0 ] && [[ "$1" != --* ]] || die "选项 $option 缺少值。" 2
                 value="$1"; shift
                 [ -n "$value" ] || die "选项 $option 不能为空。" 2
@@ -5563,6 +5597,7 @@ parse_cli() {
                     --address) CLI_ADDRESS="$value" ;;
                     --edge) CLI_EDGE="$value" ;;
                     --strategy) CLI_STRATEGY="$value" ;;
+                    --dns-server) CLI_DNS_SERVER="$value" ;;
                     --lines) CLI_LINES="$value" ;;
                     --source) CLI_LOG_SOURCE="$value" ;;
                     --hop-ports) CLI_HOP_PORTS="$value" ;;
@@ -5596,7 +5631,7 @@ parse_cli() {
     # Reject irrelevant options rather than silently ignoring a typo in automation.
     for option in "${used_options[@]}"; do
         case "$CLI_COMMAND:$option" in
-            add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|uninstall:--keep-bbr) ;;
+            add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|outbound:--dns-server|uninstall:--keep-bbr) ;;
             logs:--lines|logs:--source|logs:--tag) ;;
             add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
             add:--sni-region|add:--sni-category|add:--sni-hosts|add:--sni-jobs|add:--sni-samples|add:--sni-timeout) ;;
@@ -5647,7 +5682,8 @@ parse_cli() {
     fi
     if [ "$CLI_COMMAND" = delete ]; then [ -n "$CLI_TAG" ] || die 'delete 需要 --tag。' 2; fi
     if [ "$CLI_COMMAND" = outbound ]; then
-        case "$CLI_STRATEGY" in auto|ipv4_only|ipv6_only) ;; *) die 'outbound 需要 --strategy auto|ipv4_only|ipv6_only。' 2 ;; esac
+        valid_outbound_strategy "$CLI_STRATEGY" || die 'outbound 需要 --strategy auto|prefer_ipv4|prefer_ipv6|ipv4_youtube_ipv6|ipv6_youtube_ipv4|ipv4_only|ipv6_only。' 2
+        valid_outbound_dns "$CLI_DNS_SERVER" || die '--dns-server 必须为 local 或 IPv4/IPv6 地址（UDP/53）。' 2
     fi
     if [ "$CLI_COMMAND" = add ]; then
         case "$CLI_PROTOCOL" in
@@ -5696,16 +5732,149 @@ require_config() {
     jq -e 'type == "object" and (.inbounds | type == "array")' "$CONFIG_FILE" >/dev/null || return 1
 }
 
+valid_outbound_strategy() {
+    case "$1" in auto|prefer_ipv4|prefer_ipv6|ipv4_youtube_ipv6|ipv6_youtube_ipv4|ipv4_only|ipv6_only) return 0 ;; *) return 1 ;; esac
+}
+
+valid_outbound_dns() {
+    local address="$1" part left right
+    [ -z "$address" ] || [ "$address" = local ] || {
+        if [[ "$address" == *:* ]]; then
+            [[ "$address" =~ ^[0-9A-Fa-f:]+$ && "$address" == *:*:* && ${#address} -le 39 ]] || return 1
+            [[ "$address" != *:::* ]] || return 1
+            local -a groups=() tail_groups=()
+            if [[ "$address" == *::* ]]; then
+                left="${address%%::*}" right="${address#*::}"
+                [[ "$right" != *::* && "$left" != :* && "$right" != *: ]] || return 1
+                [ -z "$left" ] || IFS=: read -r -a groups <<< "$left"
+                [ -z "$right" ] || IFS=: read -r -a tail_groups <<< "$right"
+                groups+=("${tail_groups[@]}")
+                [ "${#groups[@]}" -lt 8 ] || return 1
+            else
+                [[ "$address" != :* && "$address" != *: ]] || return 1
+                IFS=: read -r -a groups <<< "$address"
+                [ "${#groups[@]}" -eq 8 ] || return 1
+            fi
+            for part in "${groups[@]}"; do [[ "$part" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1; done
+        else
+            [[ "$address" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+            local -a octets
+            IFS=. read -r -a octets <<< "$address"
+            for part in "${octets[@]}"; do
+                [ "$((10#$part))" -le 255 ] && { [ "$part" = 0 ] || [[ "$part" != 0* ]]; } || return 1
+            done
+        fi
+    }
+}
+
+# Generate a candidate without touching the running config. State in .secrets
+# records only fields owned by this feature, so auto can restore custom DNS.
+write_outbound_config() {
+    local target="$1" modern="$2" state="$3" preset="$4" dns="$5" reset="$6"
+    jq --argjson modern "$modern" --argjson state "$state" --arg preset "$preset" --arg dns "$dns" --argjson reset "$reset" '
+      def resolver_tag: "onebox-outbound-dns";
+      def youtube_tag: "onebox-youtube";
+      def restore_fields($saved; $keys):
+        . as $current | reduce $keys[] as $key ($current;
+          if ($saved | has($key)) then .[$key] = $saved[$key] else del(.[$key]) end);
+      def strategy($value):
+        del(.domain_strategy, .domain_resolver) |
+        if $modern then .domain_resolver = ({server:resolver_tag} +
+          if $value == "auto" then {} else {strategy:$value} end)
+        elif $value != "auto" then .domain_strategy = $value else . end;
+      if ([.outbounds[]? | select(.tag == "direct")] | length) > 1 or
+         any(.outbounds[]?; .tag == "direct" and .type != "direct") then
+        error("direct tag must uniquely identify a direct outbound") else . end |
+      if $state != null then
+        .outbounds |= map(select(.tag != youtube_tag)) |
+        if .route.rules != null then .route.rules |= map(select(.outbound != youtube_tag)) else . end |
+        if .dns.servers != null then .dns.servers |= map(select(.tag != resolver_tag)) else . end |
+        (.outbounds[]? | select(.tag == "direct")) |= restore_fields($state.base.direct; ["domain_strategy","domain_resolver"]) |
+        .dns |= restore_fields($state.base.dns; ["strategy","final"]) |
+        .route |= restore_fields($state.base.route; ["default_domain_resolver"])
+      elif any(.outbounds[]?; .tag == youtube_tag) or any(.dns.servers[]?; .tag == resolver_tag) or
+           any(.route.rules[]?; .outbound == youtube_tag) then
+        error("reserved OneBox routing tags already exist; refusing to overwrite")
+      else . end |
+      if ([.outbounds[]? | select(.tag == "direct")] | length) == 0 then
+        .outbounds = ((.outbounds // []) + [{type:"direct",tag:"direct"}]) else . end |
+      if $reset then
+        if $state == null then (.outbounds[] | select(.tag == "direct")) |= del(.domain_strategy,.domain_resolver) else . end
+      else
+        (if $preset == "ipv4_youtube_ipv6" then "ipv4_only"
+         elif $preset == "ipv6_youtube_ipv4" then "ipv6_only" else $preset end) as $default |
+        .dns.servers = ((.dns.servers // []) + [
+          if $modern then
+            if $dns == "local" then {type:"local",tag:resolver_tag}
+            else {type:"udp",tag:resolver_tag,server:$dns} end
+          else {tag:resolver_tag,address:(if $dns == "local" then "local" else "udp://" + (if ($dns | contains(":")) then "["+$dns+"]" else $dns end) end)} end
+        ]) |
+        .dns.final = resolver_tag |
+        if $default == "auto" then del(.dns.strategy) else .dns.strategy = $default end |
+        if $modern then .route.default_domain_resolver = ({server:resolver_tag} +
+          if $default == "auto" then {} else {strategy:$default} end) else . end |
+        (.outbounds[] | select(.tag == "direct")) |= strategy($default) |
+        if $preset == "ipv4_youtube_ipv6" or $preset == "ipv6_youtube_ipv4" then
+          .outbounds += [({type:"direct",tag:youtube_tag} |
+            strategy(if $preset == "ipv4_youtube_ipv6" then "ipv6_only" else "ipv4_only" end))] |
+          # Append after existing rules to preserve private-network rejects and
+          # user overrides; route.final remains unchanged.
+          .route.rules = ((.route.rules // []) + [{
+            domain_suffix:["youtube.com","googlevideo.com","ytimg.com","youtu.be","yt.be",
+              "youtube-nocookie.com","youtubekids.com","youtubei.googleapis.com",
+              "youtube.googleapis.com","youtubeembeddedplayer.googleapis.com"],
+            domain:["yt3.googleusercontent.com"],outbound:youtube_tag}])
+        else . end
+      end |
+      if (.dns.servers | length) == 0 then del(.dns.servers) else . end |
+      if .dns == {} or .dns == null then del(.dns) else . end |
+      if .route == {} or .route == null then del(.route) else . end
+    ' "$CONFIG_FILE" > "$target"
+}
+
 cli_outbound() {
-    backup_config || return 1
-    if [ "$CLI_STRATEGY" = auto ]; then
-        apply_jq_config '(.outbounds[] | select(.tag=="direct")) |= del(.domain_strategy, .domain_resolver)' || return 1
-    elif sb_ge_112 || { [ "$NON_INTERACTIVE" = 0 ] && ! kernel_ok; }; then
-        apply_jq_config "$JQ_DNS_LOCAL | (.outbounds[] | select(.tag==\"direct\")) |= (del(.domain_strategy) | .domain_resolver = {\"server\": \"dns-local\", \"strategy\": \$s})" --arg s "$CLI_STRATEGY" || return 1
-    else
-        apply_jq_config '(.outbounds[] | select(.tag=="direct")).domain_strategy = $s' --arg s "$CLI_STRATEGY" || return 1
+    valid_outbound_strategy "$CLI_STRATEGY" && valid_outbound_dns "${CLI_DNS_SERVER:-}" || return 2
+    load_secrets || return 1
+    local modern=false reset=false state="${OUTBOUND_STATE:-null}" dns="${CLI_DNS_SERVER:-}" candidate next_state
+    require_kernel_binary || return 1
+    sb_ge_112 && modern=true
+    if [ "$state" != null ]; then
+        jq -e 'type == "object" and .schema == 1 and (.base | type == "object") and (.preset | type == "string") and (.dns | type == "string")' <<< "$state" >/dev/null || {
+            printf '[错误] 出站预设恢复记录损坏，拒绝覆盖；请检查 .secrets 中的 OUTBOUND_STATE。\n' >&2; return 1;
+        }
     fi
-    restart_service && commit_config
+    if [ "$CLI_STRATEGY" = auto ] && [ -z "$dns" ]; then reset=true; fi
+    if [ -z "$dns" ]; then
+        if [ "$state" != null ]; then dns=$(jq -r '.dns' <<< "$state"); else dns=local; fi
+    fi
+    valid_outbound_dns "$dns" || return 2
+    if [ "$state" = null ]; then
+        next_state=$(jq -c '{schema:1,base:{
+          direct:([.outbounds[]? | select(.tag == "direct") | {domain_strategy,domain_resolver} | with_entries(select(.value != null))][0] // {}),
+          dns:((.dns // {}) | {strategy,final} | with_entries(select(.value != null))),
+          route:((.route // {}) | {default_domain_resolver} | with_entries(select(.value != null)))}}' "$CONFIG_FILE") || return 1
+    else next_state="$state"; fi
+    next_state=$(jq -c --arg preset "$CLI_STRATEGY" --arg dns "$dns" '. + {preset:$preset,dns:$dns}' <<< "$next_state") || return 1
+    candidate=$(mktemp "${CONFIG_FILE}.outbound.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$candidate")
+    if ! write_outbound_config "$candidate" "$modern" "$state" "$CLI_STRATEGY" "$dns" "$reset" ||
+       ! check_kernel_config "$candidate"; then
+        rm -f "$candidate"
+        printf '[错误] 出站预设校验失败，当前配置与服务未修改。\n' >&2
+        return 1
+    fi
+    backup_config || return 1
+    chmod 600 "$candidate" && mv -f "$candidate" "$CONFIG_FILE" || return 1
+    if [ "$reset" = true ]; then
+        remove_secret OUTBOUND_STATE || return 1
+        unset OUTBOUND_STATE
+    else
+        save_secret OUTBOUND_STATE "$next_state" || return 1
+        OUTBOUND_STATE="$next_state"
+    fi
+    restart_service && commit_config || return 1
+    if [ "$reset" = true ]; then printf '[完成] 已恢复默认出站/预设前的解析设置。\n'
+    else printf '[完成] 出站预设：%s；DNS：%s。\n' "$CLI_STRATEGY" "$dns"; fi
 }
 
 managed_service_state() {
@@ -6982,7 +7151,7 @@ menu_action_dispatch() {
             fi ;;
         bbr) ensure_deps sysctl modprobe && enable_bbr ;;
         outbound)
-            CLI_STRATEGY="$2"
+            CLI_STRATEGY="$2" CLI_DNS_SERVER="${3:-}"
             require_config && cli_outbound ;;
         uninstall) uninstall_all confirmed ;;
         *) return 2 ;;
