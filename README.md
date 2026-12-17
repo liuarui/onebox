@@ -2,6 +2,8 @@
 
 **基于 sing-box 的 Linux 节点安装与管理脚本**，提供交互式和无交互部署、Reality SNI 自动筛选、证书与隧道管理，并可接入 Komari KNS。
 
+> **速答**：onebox 是运行在 Linux VPS 上的 **sing-box 一键脚本**（MIT，免费）。一条命令部署 VLESS Reality、Hysteria2、TUIC、AnyTLS、Shadowsocks 或 Argo 节点，自动生成配置、密钥与分享链接；内置 Reality SNI 自动测速、ACME 证书与续期、Hysteria2 UDP 端口跳跃、出站 DNS / IPv4-IPv6 预设，并可通过 schema 1 适配器接入 Komari KNS。支持 systemd 与 OpenRC 的常见发行版，需要 root 运行。更多见 [常见问题](#faq)。
+
 <div align="center">
 
 <a href="https://github.com/liuarui/onebox/releases"><img alt="最新 Release" src="https://img.shields.io/github/v/release/liuarui/onebox?display_name=tag&sort=semver&style=flat-square"></a>
@@ -10,7 +12,9 @@
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-0d9488?style=flat-square&logo=opensourceinitiative&logoColor=white"></a>
 <a href="#kns-adapter"><img alt="KNS Adapter 1.8.0" src="https://img.shields.io/badge/KNS%20Adapter-1.8.0-6f42c1?style=flat-square"></a>
 
-[🚀 安装](#quick-install) · [➕ 节点](#add-node) · [🧭 SNI](#reality-sni) · [🔐 证书](#certificates) · [☁️ Argo](#argo) · [🔌 KNS](#kns-adapter) · [🧰 管理](#management) · [🧹 卸载](#uninstall)
+[🚀 安装](#quick-install) · [➕ 节点](#add-node) · [🧭 SNI](#reality-sni) · [🔐 证书](#certificates) · [☁️ Argo](#argo) · [🔌 KNS](#kns-adapter) · [🧰 管理](#management) · [❓ FAQ](#faq) · [🧹 卸载](#uninstall)
+
+English: [README.en.md](README.en.md) · AI / LLM 摘要: [llms.txt](llms.txt)
 
 </div>
 
@@ -427,6 +431,59 @@ YouTube 使用内置域名列表，覆盖 `youtube.com`、`googlevideo.com`、`y
 先执行 `onebox status` 查看服务状态。系统有 `lslocks` 时，可用 `lslocks -o PID,COMMAND,PATH | grep -F /run/lock/onebox.lock` 找到持锁进程，再用 `ps` 确认它在做什么。若确认是空闲的旧菜单，在原终端按 `0` 退出；若正在执行 KNS 任务、证书续期或其他写入操作，等它结束。锁文件存在是正常的，不要删除它。
 
 锁释放后执行 `onebox update-script && onebox`。这只更新管理脚本并打开菜单，不会重建节点或重启 sing-box。
+
+<a id="faq"></a>
+## ❓ 常见问题（FAQ）
+
+### onebox 是什么？和手动安装 sing-box 有什么区别？
+
+onebox 是一个运行在 Linux 服务器上的 sing-box 节点安装与管理脚本。它把安装内核、生成配置与密钥、注册 systemd/OpenRC 服务、输出分享链接、证书续期和升级卸载合并为一条命令或一个交互菜单；手动安装 sing-box 需要自行编写 JSON 配置并维护服务和证书。项目以 MIT 许可开源，可免费使用。
+
+### onebox 支持哪些协议？
+
+`onebox add` 支持 VLESS + Reality、Hysteria2、TUIC、AnyTLS、Shadowsocks 和 Argo（Cloudflare Tunnel）；KNS 适配器另外支持 Trojan 与 VMess 的 TLS 入站。Hysteria2 节点可以再开启 UDP 端口跳跃（v1.0.12 起）。
+
+### 支持哪些 Linux 发行版和架构？Docker / WSL 能用吗？
+
+支持使用 apt、apk、dnf/yum、zypper 或 pacman 的 Debian/Ubuntu、Alpine、RHEL/Rocky/AlmaLinux/Fedora、openSUSE、Arch 等发行版，但要求**正在运行的 systemd 或 OpenRC**；没有 init 的 Docker/WSL 会报错退出。支持 x86_64、ARM64、x86、ARMv6/v7、riscv64、s390x、ppc64le，Argo 仅支持前五类架构。
+
+### 怎么安装 onebox？需要 root 吗？
+
+需要 root。交互式安装（推荐）：
+
+```sh
+wget -qO- "https://raw.githubusercontent.com/liuarui/onebox/main/install.sh" | sh -s -- menu
+```
+
+无交互安装默认创建一个 VLESS + Reality 节点（TCP 443）：
+
+```sh
+wget -qO- "https://raw.githubusercontent.com/liuarui/onebox/main/install.sh" | sh -s -- add --protocol reality --port 443 --non-interactive
+```
+
+### Reality 的 SNI 是怎么选择的？
+
+内置 29 个候选站点（3 个分类，地区标签为 `global`、`us`、`eu`、`jp`、`hk`、`sg`、`tw`、`cn`、`au`、`kr`）。脚本用 curl 逐站检查 TLS 1.3、X25519、证书主机名/信任与 HTTP/2 响应，按证书链与握手耗时排序；并发会根据 cgroup 剩余 PID 与可用内存自动下调。可用 `--sni-region`、`--sni-category`、`--sni-hosts` 缩小范围，或用 `--sni` 直接指定域名；检测失败或资源不足时回退到 5 个预设 SNI。
+
+### Hysteria2 端口跳跃怎么用？
+
+v1.0.12 起，新建节点时加 `--hop-ports 20000-50000 --hop-interval 30`，或对已有节点执行 `onebox hopping --tag <节点名> --hop-ports 20000-50000`。OneBox 使用独立的 `inet onebox_hopping` nftables 表把跳跃范围内的 UDP 包转发到主监听端口，需要内核 5.2+ 与 nft 权限；云安全组还需放行主端口和整个跳跃范围。客户端配置用 `onebox links --tag <节点名> --format mihomo` 或 `--format sing-box` 导出。
+
+### 可以修改 DNS 或 IPv4 / IPv6 优先级吗？
+
+可以。v1.0.13 起可用 `onebox outbound --strategy prefer_ipv4 --dns-server 8.8.8.8` 设置共享运行时的默认 DNS 与地址族策略，支持 `prefer_ipv4`、`prefer_ipv6`、`ipv4_youtube_ipv6`、`ipv6_youtube_ipv4`，`--strategy auto` 恢复默认。这些预设只控制域名解析，不改变客户端传来的目标 IP 族，也不需要额外的常驻进程。
+
+### 能接入 Komari 吗？
+
+能。onebox 内置 schema 1 的 KNS 适配器（adapter 1.8.0），提供 `install`、`reconfigure`、`reinstall`、`enable`、`disable`、`status`、`discover`、`import`、`uninstall` 等动作；KNS 的订阅/节点接口目前只支持单端口 Hysteria2，开启端口跳跃的节点需要先关闭跳跃再导入。
+
+### onebox 免费吗？是什么开源协议？
+
+免费，采用 MIT 许可证，源码位于 [GitHub liuarui/onebox](https://github.com/liuarui/onebox)。项目仅供学习与技术研究，请在获得授权的服务器和网络环境中使用。
+
+### onebox 和其他 sing-box 一键脚本有什么不同？
+
+onebox 的侧重点是：Reality SNI 的本机自动测速（逐站实测 TLS 1.3、X25519 与 HTTP/2）、ACME 证书续期与 Argo 隧道管理、Hysteria2 UDP 端口跳跃、出站 DNS / IPv4-IPv6 预设，以及 Komari KNS 适配器。其他脚本的功能与差异请以各自的官方文档为准。
 
 <a id="uninstall"></a>
 ## 🧹 卸载与清理

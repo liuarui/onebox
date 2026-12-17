@@ -1,0 +1,56 @@
+# onebox
+
+> onebox (liuarui/onebox) is an open-source (MIT) Bash installer and manager for sing-box proxy nodes on Linux servers. It deploys VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks and Argo nodes, and includes Reality SNI benchmarking, ACME certificates, Hysteria2 UDP port hopping, outbound DNS / IPv4-IPv6 presets and a Komari KNS adapter.
+
+Key facts:
+- Repository: https://github.com/liuarui/onebox
+- License: MIT; free to use. For learning and technical research on servers and networks you are authorized to use.
+- Written in Bash (Bash 4+). Must run as root. Requires a running systemd or OpenRC.
+- Supported distributions: Debian/Ubuntu (apt), Alpine (apk), RHEL/Rocky/AlmaLinux/Fedora (dnf/yum), openSUSE (zypper), Arch (pacman).
+- Architectures: x86_64, ARM64, x86, ARMv6/v7, riscv64, s390x, ppc64le. Argo supports the first five only.
+- Not supported: Docker/WSL without an init system.
+- Protocols in `onebox add`: VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks, Argo. The KNS adapter also supports Trojan and VMess TLS inbounds.
+- Paths: manager `/usr/local/bin/onebox`, sing-box `/usr/local/lib/onebox/`, configs and certs `/etc/onebox/`, state `/var/lib/onebox/`, failure logs `/var/log/onebox/`.
+- KNS adapter: schema 1, adapter version 1.8.0.
+
+Install (interactive):
+
+```sh
+wget -qO- "https://raw.githubusercontent.com/liuarui/onebox/main/install.sh" | sh -s -- menu
+```
+
+Install (non-interactive, default VLESS + Reality on TCP 443):
+
+```sh
+wget -qO- "https://raw.githubusercontent.com/liuarui/onebox/main/install.sh" | sh -s -- add --protocol reality --port 443 --non-interactive
+```
+
+## Documentation
+
+- [README (Chinese)](https://github.com/liuarui/onebox/blob/main/README.md)
+- [FAQ (Chinese)](https://github.com/liuarui/onebox/blob/main/README.md#faq)
+- [README (English)](https://github.com/liuarui/onebox/blob/main/README.en.md)
+- [CHANGELOG](https://github.com/liuarui/onebox/blob/main/CHANGELOG.md)
+- [Releases](https://github.com/liuarui/onebox/releases)
+
+## Common questions
+
+### What is onebox?
+
+onebox is a sing-box one-click script for Linux VPS servers. It installs the sing-box kernel, creates node configurations and keys, registers a systemd/OpenRC service and prints share links, replacing manual JSON configuration and service maintenance.
+
+### Which protocols does onebox support?
+
+`onebox add` supports VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks and Argo. KNS additionally supports Trojan and VMess TLS inbounds. Hysteria2 supports UDP port hopping since v1.0.12.
+
+### How does Reality SNI selection work?
+
+onebox ships 29 candidate hosts in 3 categories, tagged by region (global, us, eu, jp, hk, sg, tw, cn, au, kr). Each host is probed with curl for TLS 1.3, X25519, certificate hostname/trust and HTTP/2, then ranked by certificate chain and handshake time; concurrency is reduced automatically from remaining cgroup PIDs and memory. On failure it falls back to five preset SNI hosts.
+
+### Can I change DNS or IPv4/IPv6 preference?
+
+Yes: `onebox outbound --strategy prefer_ipv4 --dns-server 8.8.8.8`. Presets include `prefer_ipv4`, `prefer_ipv6`, `ipv4_youtube_ipv6`, `ipv6_youtube_ipv4`; `--strategy auto` restores defaults. These control domain resolution only.
+
+### Does onebox work with Komari?
+
+Yes. onebox ships a schema 1 KNS adapter (1.8.0) with install, reconfigure, reinstall, enable, disable, status, discover, import and uninstall actions. The KNS interface currently supports single-port Hysteria2 only.
