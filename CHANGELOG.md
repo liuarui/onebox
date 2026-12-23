@@ -2,6 +2,13 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.16] - 2026-12-23
+
+- Extend the KNS adapter to schema 1 adapter `1.9.0` with a dedicated `tsubasa-tun` runtime and id `onebox-tsubasa`, including deployment, discovery, takeover, reconfigure/reinstall, enable/disable, status preview, uninstall and rollback.
+- Report Tsubasa metadata without credentials during KNS discovery and return structured `tsubasa://` subscription fields plus owned resources on callbacks.
+- Allow Hysteria2 and other TLS KNS nodes to omit SNI and resolve it through OneBox's bounded preference scan. Tsubasa QUIC SNI uses the same scan and rejects Cloudflare domains.
+- Keep the existing shared sing-box runtime and add the independent Tsubasa service only for Tsubasa instances; no additional resident process is introduced beyond the selected Tsubasa server.
+
 ## [1.0.15] - 2026-12-23
 
 - Select the Tsubasa QUIC camouflage SNI through OneBox's existing SNI preference scan instead of a fixed `www.cloudflare.com` default, reusing region/category/custom-host filters and resource-aware concurrency.

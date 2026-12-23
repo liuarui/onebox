@@ -10,7 +10,7 @@
 <a href="#notice"><img alt="Bash 4 及以上" src="https://img.shields.io/badge/Bash-4%2B-4EAA25?style=flat-square&logo=gnubash&logoColor=white"></a>
 <a href="#notice"><img alt="Linux，systemd 或 OpenRC" src="https://img.shields.io/badge/Linux-systemd%20%7C%20OpenRC-333?style=flat-square&logo=linux&logoColor=white"></a>
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-0d9488?style=flat-square&logo=opensourceinitiative&logoColor=white"></a>
-<a href="#kns-adapter"><img alt="KNS Adapter 1.8.0" src="https://img.shields.io/badge/KNS%20Adapter-1.8.0-6f42c1?style=flat-square"></a>
+<a href="#kns-adapter"><img alt="KNS Adapter 1.9.0" src="https://img.shields.io/badge/KNS%20Adapter-1.9.0-6f42c1?style=flat-square"></a>
 
 [🚀 安装](#quick-install) · [➕ 节点](#add-node) · [🧭 SNI](#reality-sni) · [🔐 证书](#certificates) · [☁️ Argo](#argo) · [🔌 KNS](#kns-adapter) · [🧰 管理](#management) · [❓ FAQ](#faq) · [🧹 卸载](#uninstall)
 
@@ -256,7 +256,7 @@ QUIC 伪装复用 OneBox 的 SNI 优选：省略 `--sni` 时按出口 IP 地区�
 
 > **上游许可证**：`tsubasa` 与 `yamabiko` 采用 PolyForm Noncommercial License 1.0.0，不是 OneBox 的 MIT 许可证，也不能据此视为可商用。OneBox 只从 AFK-in-RL/tsubasa 官方 GitHub Release 下载经 SHA-256 校验的二进制；使用者需要自行遵守上游许可。Tsubasa 当前仍是自定义握手，未经独立安全审计，应按上游文档将其视为私密链路保护工具。
 
-此节点独立于 sing-box，因此当前不会出现在 KNS schema 1 的节点发现与订阅中；可使用 `onebox links --tag NAME` 或 `onebox list` 单独发布。
+此节点独立于 sing-box。KNS 适配器 `1.9.0` 使用独立 Runtime `onebox-tsubasa` 接入 Tsubasa：支持在 KNS 中部署、扫描并接管已有节点、修改/重装、启停、状态核查和卸载，并可在订阅中以原始 `tsubasa://` 或 yamabiko 专属格式发布。每台机器只能运行一个 Tsubasa 节点；Clash/Mihomo 和 sing-box 原生格式不能表示 Tsubasa，会跳过它并保留计数。KNS 无需新增常驻进程，Tsubasa 服务仍是唯一的独立进程。
 
 ### 🔀 Hysteria2 端口跳跃
 
@@ -348,7 +348,7 @@ onebox add --protocol argo --tag argo-1 --port 18080 \
 <a id="kns-adapter"></a>
 ## 🔌 Komari KNS 适配器
 
-`onebox kns` schema 1 适配器版本为 `1.8.0`，支持历史节点只读发现、只读凭据导入、显式接管，以及 KNS 节点安装/状态/启停/重装/重配置/卸载和 Runtime 维护。`discover` 只返回 tag、协议、监听和可导入性，不返回凭据；`import` 只读取支持的旧节点并交给 KNS 加密保存，不修改 OneBox 配置。`claim` 会把一个受支持的旧入站迁移到 KNS 专属 tag 并写入受限权限的实例清单，保留原协议、端口、凭据和 TLS 配置；配置校验、共享服务重载或一次性 HTTPS 回调失败时会尝试回滚。接管后可通过 KNS 重配置、启停、重装和卸载该实例。接管和卸载都会重载共享 sing-box 服务，可能短暂影响同机其他节点；卸载只删除该 KNS 实例，不会停止或移除共享服务。只读 `status` 返回资源归属、共享引用计数和卸载预览。当前支持单用户 VLESS Reality、Hysteria2、TUIC、AnyTLS 和 Shadowsocks；VLESS WS/Argo、多用户节点和不完整配置会显示为暂不支持。停用或卸载仅在共享配置不再引用对应端口/协议时清理防火墙规则。回调包含协议凭据和 TLS 参数（包括 ALPN）。
+`onebox kns` schema 1 适配器版本为 `1.9.0`，支持历史节点只读发现、只读凭据导入、显式接管，以及 KNS 节点安装/状态/启停/重装/重配置/卸载和 Runtime 维护。`discover` 只返回 tag、协议、监听和可导入性，不返回凭据；`import`/`claim` 支持 sing-box 旧节点与独立 Tsubasa 节点。Tsubasa 使用 `tsubasa-tun` Runtime 和 `onebox-tsubasa` 实例标识：部署、扫描、接管、修改、重装、启停、状态预览与卸载均通过其独立状态/配置文件完成；每台机器只允许一个 Tsubasa 节点，`install`/`claim`/`reconfigure` 失败会恢复原服务、配置、密钥和清单。只读 `status` 返回资源归属、端口范围和卸载预览。sing-box 部分继续支持单用户 VLESS Reality、Hysteria2、TUIC、AnyTLS 和 Shadowsocks；VLESS WS/Argo、多用户节点和不完整配置会显示为暂不支持。TLS 协议（包括 Hysteria2 和 Tsubasa QUIC）省略 SNI 时，OneBox 会复用有界 SNI 优选并把最终域名写入回调；Tsubasa 禁止 Cloudflare 域名。停用或卸载仅在共享配置不再引用对应端口/协议时清理防火墙规则。回调包含协议凭据和 TLS 参数（包括 ALPN）。
 
 小内存或低 PID 限额 LXC 会优先走串行路径：Reality 自动检测按可见 cgroup PID/内存余量调低并发；旧节点发现批量读取端口元数据，避免每个 inbound 单独启动 jq；证书域名优先使用 OneBox secrets/配置，缺失时最多启动一个 openssl 进程读取证书 CN，不再启动多进程管道。内存不设固定 MiB 启动门槛，KNS/OneBox 操作直接执行，真实命令失败时返回实际错误；RAM 余量只用于调节 SNI 扫描并发，资源不足以扫描时 KNS 会回退到预设 SNI。PID 额度仍按操作预检：只读发现/列表至少 3 个可见 PID，旧节点导入至少 5 个，安装、配置变更、启停、接管、卸载、脚本/内核升级及初始化至少 8 个。Linux cgroup 的 `pids.current` 统计内核 task，包含线程，因此 20–30 的总额度还要扣除容器 init、Komari Agent、sing-box 和其他进程/线程。PID 余量是启动前采样，不是预留；其他系统进程仍可能抢占，隐藏的宿主机限制也无法探测。运行仍需要 Bash 4+、jq（导入还需 curl 与支持 `--close` 的 flock），并要求 systemd 或 OpenRC；在无 init 容器或依赖缺失且无法预装的环境中不保证可用。
 
@@ -529,7 +529,7 @@ v1.0.12 起，新建节点时加 `--hop-ports 20000-50000 --hop-interval 30`，�
 
 ### 能接入 Komari 吗？
 
-能。onebox 内置 schema 1 的 KNS 适配器（adapter 1.8.0），提供 `install`、`reconfigure`、`reinstall`、`enable`、`disable`、`status`、`discover`、`import`、`uninstall` 等动作；KNS 的订阅/节点接口目前只支持单端口 Hysteria2，开启端口跳跃的节点需要先关闭跳跃再导入。
+能。onebox 内置 schema 1 的 KNS 适配器（adapter 1.9.0），提供 `install`、`reconfigure`、`reinstall`、`enable`、`disable`、`status`、`discover`、`import`、`uninstall` 等动作，并增加独立 Tsubasa Runtime。KNS 可部署、接管和维护 Tsubasa 节点，通过 `tsubasa://` 订阅发布；Hysteria2 与 Tsubasa QUIC 的 SNI 可留空自动优选。KNS 原生 Clash/Mihomo 与 sing-box 格式不能表示 Tsubasa，会跳过并计数；开启端口跳跃的 Hysteria2 节点仍需先关闭跳跃再导入。
 
 ### onebox 免费吗？是什么开源协议？
 

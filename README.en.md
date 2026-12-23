@@ -95,7 +95,7 @@ Yes. Since v1.0.13, `onebox outbound --strategy prefer_ipv4 --dns-server 8.8.8.8
 
 ### Does it integrate with Komari?
 
-Yes. onebox includes a schema 1 KNS adapter (adapter 1.8.0) exposing `install`, `reconfigure`, `reinstall`, `enable`, `disable`, `status`, `discover`, `import` and `uninstall` actions. The KNS subscription/node interface currently supports single-port Hysteria2 only; disable port hopping before importing a hopping node.
+Yes. onebox includes a schema 1 KNS adapter (adapter `1.9.0`) exposing `install`, `reconfigure`, `reinstall`, `enable`, `disable`, `status`, `discover`, `import` and `uninstall` actions for the shared sing-box runtime and the independent Tsubasa runtime. Hysteria2 and other TLS nodes can leave SNI empty so OneBox selects it with the bounded preference scan. Tsubasa uses `tsubasa://` subscriptions; native Clash/Mihomo and sing-box formats skip it. Disable Hysteria2 port hopping before importing a hopping node.
 
 ### Is onebox free? What license?
 
@@ -109,7 +109,7 @@ onebox focuses on per-server Reality SNI benchmarking (measuring TLS 1.3, X25519
 
 `onebox add --protocol tsubasa --tag tsubasa-1 --port 15300` installs the independent `tsubasa-tun` server and exports a `tsubasa://` link for [yamabiko](https://github.com/AFK-in-RL/yamabiko). Defaults enable multi-client TUN gateway mode, TCP streams, FEC and QUIC look on UDP 15300. The QUIC camouflage SNI is selected automatically through OneBox's SNI preference scan; `cloudflare.com` and its subdomains are rejected. Use `--look`, `--sni`, `--sni-region`, `--sni-category`, `--sni-hosts`, `--transport`, `--listen-ports`, `--tun-addr` and `--tsubasa-version` to customize it (an explicit `--sni` skips the scan, `--look off` uses no SNI); `onebox links --tag NAME --address HOST` prints the link.
 
-Alpine uses OpenRC, and the official static Go binary supports Linux amd64 and arm64. LXC works only when `/dev/net/tun`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, writable IPv4 forwarding and forwarding/NAT permissions are available; OneBox checks these before download. Tsubasa links are not importable by Clash/Mihomo/sing-box and are currently outside the KNS schema. Upstream tsubasa and yamabiko use PolyForm Noncommercial 1.0.0, not OneBox's MIT license.
+Alpine uses OpenRC, and the official static Go binary supports Linux amd64 and arm64. LXC works only when `/dev/net/tun`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, writable IPv4 forwarding and forwarding/NAT permissions are available; OneBox checks these before download. Tsubasa links are not importable by Clash/Mihomo/sing-box. The KNS adapter `1.9.0` exposes Tsubasa through the independent `tsubasa-tun` runtime (`onebox-tsubasa`) for deployment, takeover, editing, lifecycle, status and `tsubasa://` subscription output; native Clash/Mihomo and sing-box formats skip it. One managed Tsubasa node is allowed per host. Upstream tsubasa and yamabiko use PolyForm Noncommercial 1.0.0, not OneBox's MIT license.
 
 ## Links
 

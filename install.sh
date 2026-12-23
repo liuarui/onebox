@@ -117,8 +117,8 @@ KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.15"
-KNS_ADAPTER_VERSION="1.8.0"
+ONEBOX_SCRIPT_VERSION="1.0.16"
+KNS_ADAPTER_VERSION="1.9.0"
 DEFAULT_SELF_SNI="www.python.org"
 MENU_RECOVERY_FAILED=76
 
@@ -3134,7 +3134,7 @@ get_latest_tsubasa_version() {
 }
 
 tsubasa_install_dependencies() {
-    ensure_deps ip sysctl || return 1
+    ensure_deps ip sysctl tar gzip || return 1
     if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
         ensure_deps iptables || return 1
     fi
@@ -7300,26 +7300,75 @@ cli_logs() {
     journalctl -u "$svc.service" --no-pager -n "$CLI_LINES"
 }
 
+kns_runtime_engine() {
+    if [ "${1:-${KNS_PROTOCOL:-}}" = tsubasa ]; then printf 'tsubasa-tun'; else printf 'sing-box'; fi
+}
+
+kns_runtime_id() {
+    if [ "${1:-${KNS_PROTOCOL:-}}" = tsubasa ]; then printf 'onebox-tsubasa'; else printf 'onebox-main'; fi
+}
+
 kns_emit_error() {
-    local code="$1" message="$2"
+    local code="$1" message="$2" engine
+    engine=$(kns_runtime_engine)
     jq -cn --arg version "$KNS_ADAPTER_VERSION" --arg job "${KNS_JOB_ID:-}" --arg machine "${KNS_MACHINE_UUID:-}" \
-        --arg runtime "${KNS_RUNTIME_ID:-onebox-main}" --arg id "${KNS_INSTANCE_ID:-}" --arg code "$code" --arg message "$message" \
-        '{schema:1,jobId:$job,machineUuid:$machine,status:"failed",runtime:{engine:"sing-box",id:$runtime},instances:(if $id == "" then [] else [{id:$id}] end),artifactVersion:$version,error:{code:$code,message:$message}}'
+        --arg runtime "${KNS_RUNTIME_ID:-onebox-main}" --arg engine "$engine" --arg id "${KNS_INSTANCE_ID:-}" --arg code "$code" --arg message "$message" \
+        '{schema:1,jobId:$job,machineUuid:$machine,status:"failed",runtime:{engine:$engine,id:$runtime},instances:(if $id == "" then [] else [{id:$id}] end),artifactVersion:$version,error:{code:$code,message:$message}}'
 }
 
 kns_emit_result() {
-    local operation="$1" id="$2" changed="$3" installed="$4" state="$5" health="$6"
+    local operation="$1" id="$2" changed="$3" installed="$4" state="$5" health="$6" engine
+    engine=$(kns_runtime_engine)
     jq -cn --arg version "$KNS_ADAPTER_VERSION" --arg job "${KNS_JOB_ID:-}" --arg machine "${KNS_MACHINE_UUID:-}" \
-        --arg runtime "${KNS_RUNTIME_ID:-onebox-main}" --arg operation "$operation" --arg id "$id" \
+        --arg runtime "${KNS_RUNTIME_ID:-onebox-main}" --arg engine "$engine" --arg operation "$operation" --arg id "$id" \
         --arg state "$state" --arg health "$health" --argjson changed "$changed" --argjson installed "$installed" \
-        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",action:$operation,runtime:{engine:"sing-box",id:$runtime},instances:[{id:$id,installed:$installed,installState:$state,healthLevel:$health,changed:$changed}],artifactVersion:$version}'
+        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",action:$operation,runtime:{engine:$engine,id:$runtime},instances:[{id:$id,installed:$installed,installState:$state,healthLevel:$health,changed:$changed}],artifactVersion:$version}'
 }
 
 kns_instance_file() { printf '%s/%s.json\n' "$KNS_INSTANCES_DIR" "$1"; }
 
+kns_tsubasa_listen_json() {
+    jq -cn --argjson port "$1" --argjson endPort "$2" '{host:"::",port:$port,endPort:$endPort,transport:"udp"}'
+}
+
+kns_tsubasa_resources_json() {
+    local id="$1" tag="$2" port="$3" end_port="$4" state_present="$5" config_present="$6" unit_present="$7"
+    local range_id="$port"
+    [ "$port" = "$end_port" ] || range_id="${port}-${end_port}"
+    jq -cn --arg id "$id" --arg tag "$tag" --arg range "$range_id/udp" \
+        --argjson state "$state_present" --argjson config "$config_present" --argjson unit "$unit_present" '
+      [{type:"oneboxInbound",id:$tag,owned:true,shared:false,present:true,referenceCount:1,action:"remove"},
+       {type:"tsubasaState",id:"/etc/onebox/tsubasa.json",owned:true,shared:false,present:$state,referenceCount:(if $state then 1 else 0 end),action:(if $state then "remove" else "already_absent" end)},
+       {type:"tsubasaConfig",id:"/etc/onebox/tsubasa.toml",owned:true,shared:false,present:$config,referenceCount:(if $config then 1 else 0 end),action:(if $config then "remove" else "already_absent" end)},
+       {type:"tsubasaService",id:"onebox-tsubasa",owned:true,shared:false,present:$unit,referenceCount:(if $unit then 1 else 0 end),action:(if $unit then "remove" else "already_absent" end)},
+       {type:"firewallRule",id:$range,owned:true,shared:false,present:true,referenceCount:1,action:"close"}]'
+}
+
+kns_tsubasa_client_json() {
+    local id="$1" state="$2" password="$3" tag="${4:-}" legacy="${5:-}"
+    local port end_port look sni
+    port=$(jq -r '.node.port' <<< "$state") || return 1
+    end_port=$(jq -r '.node.end_port' <<< "$state") || return 1
+    look=$(jq -r '.node.look' <<< "$state") || return 1
+    sni=$(jq -r '.node.sni // ""' <<< "$state") || return 1
+    [ -n "$tag" ] || tag=$(jq -r '.node.tag' <<< "$state") || return 1
+    local resources
+    resources=$(kns_tsubasa_resources_json "$id" "$tag" "$port" "$end_port" true true true) || return 1
+    jq -cn --arg id "$id" --arg tag "$tag" --arg legacy "$legacy" --arg password "$password" \
+        --argjson state "$state" --argjson resources "$resources" '
+      ($state.node) as $n |
+      ({id:$id,protocol:"tsubasa",tag:$tag,listen:{port:$n.port,endPort:$n.end_port,transport:"udp"},
+        tls:(if $n.look == "quic" then {security:"quic",sni:$n.sni} else {security:"none"} end),
+        credential:{type:"password",value:$password},
+        tsubasa:{port:$n.port,endPort:$n.end_port,transport:$n.transport,look:$n.look,sni:($n.sni // ""),tunAddr:$n.tun_addr,version:$n.version},
+        resources:$resources}
+       + (if $legacy == "" then {} else {legacyTag:$legacy} end))
+      ' || return 1
+}
+
 kns_schema() {
     cat <<EOF
-{"schema":1,"adapterVersion":"$KNS_ADAPTER_VERSION","scriptVersion":"$ONEBOX_SCRIPT_VERSION","runtime":{"engine":"sing-box","id":"onebox-main"},"commands":["install","reconfigure","reinstall","enable","disable","status","runtime-status","update-script","update-kernel","uninstall","list","discover","import","claim","schema"],"actions":["install","reconfigure","reinstall","enable","disable","uninstall","import","claim","update-script","update-kernel"],"protocols":{"vless":{"transports":["tcp"],"security":"reality"},"hysteria2":{"transports":["udp"]},"tuic":{"transports":["udp"]},"anytls":{"transports":["tcp"]},"shadowsocks":{"transports":["tcp+udp"]},"trojan":{"transports":["tcp"]},"vmess":{"transports":["tcp"]}},"request":{"required":["schema","jobId","machineUuid","action","runtime","idempotencyKey","report"],"instance":{"required":["id","protocol","listenPort","transport","options"],"optional":{"listenAddress":"::, 0.0.0.0, 127.0.0.1, or ::1; default ::","legacyTag":"existing inbound tag for read-only import or explicit claim"},"options":{"security":"reality for vless","sni":"optional for VLESS Reality (automatically optimized by OneBox); required for other TLS protocols","method":"optional for shadowsocks","alpn":"optional TLS ALPN array","allowInsecure":"optional client skip-cert-verify boolean","flow":"optional VLESS flow, default xtls-rprx-vision","fingerprint":"optional Reality client fingerprint","spiderX":"optional Reality spiderX path","handshakeServer":"optional Reality handshake server host","handshakePort":"optional Reality handshake server port","upMbps":"optional Hysteria2 upload Mbps","downMbps":"optional Hysteria2 download Mbps","obfs":"optional Hysteria2 obfs type (salamander)","obfsPassword":"optional Hysteria2 obfs password","alterId":"optional VMess alterId, default 0","cipher":"optional VMess cipher, default auto","congestionControl":"optional TUIC congestion control, default bbr","udpRelayMode":"optional TUIC UDP relay mode, default native"}},"upgrade":{"update-script":{"scriptSha256":"fixed SHA-256 of the trusted installer artifact; instance is null"},"update-kernel":{"version":"latest stable sing-box release; instance is null"}}},"callback":{"method":"POST","contentType":"application/json","authorization":"Bearer report.oneTimeToken","successStatus":"any HTTP 2xx"},"result":{"stdout":"redacted JSON; never contains node credentials","discovery":"metadata only; never contains credentials","runtimeStatus":{"oneboxScriptVersion":"string","oneboxScriptSha256":"sha256","singBoxVersion":"semver","serviceState":"active, inactive, or unknown"},"operationResult":"script or kernel upgrade result with versions and checksums"},"requestTransport":"root-owned mode-0600 JSON file"}
+{"schema":1,"adapterVersion":"$KNS_ADAPTER_VERSION","scriptVersion":"$ONEBOX_SCRIPT_VERSION","runtime":{"engine":"sing-box","id":"onebox-main"},"commands":["install","reconfigure","reinstall","enable","disable","status","runtime-status","update-script","update-kernel","uninstall","list","discover","import","claim","schema"],"actions":["install","reconfigure","reinstall","enable","disable","uninstall","import","claim","update-script","update-kernel"],"protocols":{"vless":{"transports":["tcp"],"security":"reality"},"hysteria2":{"transports":["udp"]},"tuic":{"transports":["udp"]},"anytls":{"transports":["tcp"]},"shadowsocks":{"transports":["tcp+udp"]},"trojan":{"transports":["tcp"]},"vmess":{"transports":["tcp"]},"tsubasa":{"transports":["udp"],"runtime":{"engine":"tsubasa-tun","id":"onebox-tsubasa"}}},"runtimes":[{"protocols":["vless","hysteria2","tuic","anytls","shadowsocks","trojan","vmess"],"engine":"sing-box","id":"onebox-main"},{"protocols":["tsubasa"],"engine":"tsubasa-tun","id":"onebox-tsubasa"}],"request":{"required":["schema","jobId","machineUuid","action","runtime","idempotencyKey","report"],"instance":{"required":["id","protocol","listenPort","transport","options"],"optional":{"listenAddress":"::, 0.0.0.0, 127.0.0.1, or ::1; default ::","legacyTag":"existing inbound tag for read-only import or explicit claim"},"options":{"security":"reality for vless; quic or none for tsubasa","sni":"optional for VLESS Reality and TLS/QUIC protocols (automatically optimized by OneBox when omitted)","method":"optional for shadowsocks","alpn":"optional TLS ALPN array","allowInsecure":"optional client skip-cert-verify boolean","flow":"optional VLESS flow, default xtls-rprx-vision","fingerprint":"optional Reality client fingerprint","spiderX":"optional Reality spiderX path","handshakeServer":"optional Reality handshake server host","handshakePort":"optional Reality handshake server port","upMbps":"optional Hysteria2 upload Mbps","downMbps":"optional Hysteria2 download Mbps","obfs":"optional Hysteria2 obfs type (salamander)","obfsPassword":"optional Hysteria2 obfs password","alterId":"optional VMess alterId, default 0","cipher":"optional VMess cipher, default auto","congestionControl":"optional TUIC congestion control, default bbr","udpRelayMode":"optional TUIC UDP relay mode, default native","endPort":"optional Tsubasa end UDP port (range up to 64 ports)","transport":"optional Tsubasa transport udp or auto, default udp","look":"optional Tsubasa look quic or off, default quic","tunAddr":"optional Tsubasa TUN CIDR, default 10.9.0.1/24","tsubasaVersion":"optional Tsubasa server version, default 310.34 or latest"}},"upgrade":{"update-script":{"scriptSha256":"fixed SHA-256 of the trusted installer artifact; instance is null"},"update-kernel":{"version":"latest stable sing-box release; instance is null"}}},"callback":{"method":"POST","contentType":"application/json","authorization":"Bearer report.oneTimeToken","successStatus":"any HTTP 2xx"},"result":{"stdout":"redacted JSON; never contains node credentials","discovery":"metadata only; never contains credentials","runtimeStatus":{"oneboxScriptVersion":"string","oneboxScriptSha256":"sha256","singBoxVersion":"semver","serviceState":"active, inactive, or unknown"},"operationResult":"script or kernel upgrade result with versions and checksums"},"requestTransport":"root-owned mode-0600 JSON file"}
 EOF
 }
 
@@ -7339,6 +7388,7 @@ onebox_certificate_domain() {
 
 kns_discover() {
     local file registered='[]' real_domain self_domain='' public_key_ports='' port pub_var pub separator=''
+    local tsubasa_discovered='[]' tsubasa_present=false tsubasa_tag='' tsubasa_config_ok=false tsubasa_binary_ok=false
     local -a manifests=() reality_ports=()
     require_config readonly || return 1
     hopping_load || return 1
@@ -7375,7 +7425,24 @@ kns_discover() {
         separator=,
     done
     public_key_ports="[${public_key_ports}]"
-    jq -c --arg version "$KNS_ADAPTER_VERSION" --argjson hops "$HOPPING_STATE" --argjson registered "$registered" --arg real "$real_domain" --arg self "$self_domain" --argjson publicKeyPorts "$public_key_ports" '
+    if tsubasa_load_state 2>/dev/null; then
+        if tsubasa_state_present; then
+            tsubasa_present=true
+            tsubasa_tag=$(jq -r '.node.tag // empty' <<< "$TSUBASA_STATE") || tsubasa_tag=""
+            if [ -f "$TSUBASA_CONFIG_FILE" ] && [ ! -L "$TSUBASA_CONFIG_FILE" ]; then tsubasa_config_ok=true; fi
+            if [ -f "$TSUBASA_BIN" ] && [ ! -L "$TSUBASA_BIN" ] && [ -x "$TSUBASA_BIN" ]; then tsubasa_binary_ok=true; fi
+            tsubasa_discovered=$(jq -cn --argjson registered "$registered" --arg tag "$tsubasa_tag" \
+                --argjson configOk "$tsubasa_config_ok" --argjson binaryOk "$tsubasa_binary_ok" \
+                '.node as $n |
+                {tag:$tag,protocol:"tsubasa",listen:{port:$n.port,endPort:$n.end_port,address:"::",transport:"udp"},
+                 managed:(($registered | index($tag)) != null),
+                 importable:($configOk and $binaryOk and (($registered | index($tag)) == null) and ($tag|test("^[A-Za-z0-9._:-]{1,128}$"))),
+                 options:{security:(if $n.look == "quic" then "quic" else "none" end),sni:($n.sni // ""),method:"",
+                   look:$n.look,transport:$n.transport,tunAddr:$n.tun_addr,tsubasaVersion:$n.version},
+                 reason:(if (($registered | index($tag)) != null) then "already_managed" elif ($tag|test("^[A-Za-z0-9._:-]{1,128}$"))|not then "invalid_tag" elif (($configOk and $binaryOk)|not) then "unsupported_or_incomplete_config" else "" end)}' <<< "$TSUBASA_STATE") || tsubasa_discovered='[]'
+        fi
+    fi
+    jq -c --arg version "$KNS_ADAPTER_VERSION" --argjson hops "$HOPPING_STATE" --argjson registered "$registered" --arg real "$real_domain" --arg self "$self_domain" --argjson publicKeyPorts "$public_key_ports" --argjson tsubasa "$tsubasa_discovered" '
       [.inbounds[]? | select((.tag? | type) == "string" and .tag != "" and .tag != "dns-in") | . as $inbound |
        ($inbound.type // "unknown") as $type |
        ($inbound.listen_port // 0) as $port |
@@ -7403,7 +7470,7 @@ kns_discover() {
          importable:($credentialShape and ($managed|not) and ($hopping|not) and ($inbound.tag|test("^[A-Za-z0-9._:-]{1,128}$")) and ((["::","0.0.0.0"] | index($listenAddr)) != null) and ($type == "shadowsocks" or $sni != "")),
          options:{security:$optionSecurity,sni:$sni,method:($inbound.method // "")},
          reason:(if $managed then "already_managed" elif $hopping then "port_hopping_requires_onebox" elif (["::","0.0.0.0"] | index($listenAddr)) == null then "unsupported_listen_address" elif (($inbound.tag|test("^[A-Za-z0-9._:-]{1,128}$"))|not) then "invalid_tag" elif (["vless","hysteria2","tuic","anytls","shadowsocks"] | index($type)) == null then "unsupported_protocol" elif ($users|length) > 1 then "multiple_users" elif $type != "shadowsocks" and $sni == "" then "missing_sni" elif $credentialShape then "" else "unsupported_or_incomplete_config" end)})]
-      | {schema:1,adapterVersion:$version,runtime:{engine:"sing-box",id:"onebox-main"},instances:.}' "$CONFIG_FILE"
+      + $tsubasa | {schema:1,adapterVersion:$version,runtime:{engine:"sing-box",id:"onebox-main"},instances:.}' "$CONFIG_FILE"
 }
 
 kns_config_transport_references() {
@@ -7452,9 +7519,53 @@ kns_status_preview() {
       )}'
 }
 
+kns_tsubasa_status_preview() {
+    local id="$1" tag="$2" port="$3" end_port="$4"
+    local state_present=false config_present=false unit_present=false resources
+    if tsubasa_state_present && [ "$(tsubasa_state_tag 2>/dev/null || :)" = "$tag" ]; then state_present=true; fi
+    if [ -f "$TSUBASA_CONFIG_FILE" ] && [ ! -L "$TSUBASA_CONFIG_FILE" ]; then config_present=true; fi
+    if [ -f "$(tsubasa_service_unit_path)" ] && [ ! -L "$(tsubasa_service_unit_path)" ]; then unit_present=true; fi
+    resources=$(kns_tsubasa_resources_json "$id" "$tag" "$port" "$end_port" "$state_present" "$config_present" "$unit_present") || return 1
+    jq -cn --argjson state "$state_present" --argjson config "$config_present" --argjson unit "$unit_present" --argjson resources "$resources" \
+        '{complete:($state and $config),serviceImpact:"stop",resources:$resources}'
+}
+
+kns_tsubasa_status() {
+    local file="$1" tag port end_port service health=L0 installed=false enabled=false config_present=false
+    local state_present=false unit_present=false manifest_enabled=true p all_listening=true sockets
+    tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state 'Tsubasa 实例登记文件无效。'; return 1; }
+    port=$(jq -er '.listen.port | numbers' "$file") || { kns_emit_error invalid_state 'Tsubasa 实例监听端口无效。'; return 1; }
+    end_port=$(jq -r '.listen.endPort // .listen.port' "$file") || return 1
+    manifest_enabled=$(jq -r 'if has("enabled") then (.enabled | tostring) else "true" end' "$file") || return 1
+    if tsubasa_state_present && [ "$(tsubasa_state_tag 2>/dev/null || :)" = "$tag" ]; then state_present=true; fi
+    if [ -f "$TSUBASA_CONFIG_FILE" ] && [ ! -L "$TSUBASA_CONFIG_FILE" ]; then config_present=true; fi
+    if [ -f "$(tsubasa_service_unit_path)" ] && [ ! -L "$(tsubasa_service_unit_path)" ]; then unit_present=true; fi
+    if [ "$state_present" = true ] && [ "$config_present" = true ]; then installed=true; fi
+    [ "$manifest_enabled" = true ] && enabled=true || enabled=false
+    service=$(managed_service_state "$TSUBASA_SERVICE" 2>/dev/null || printf 'unknown')
+    if [ "$installed" = true ] && [ "$enabled" = true ] && [ "$service" = active ] && command -v ss >/dev/null 2>&1; then
+        sockets=$(ss -H -lunp 2>/dev/null || :)
+        for ((p=port; p<=end_port; p++)); do
+            if ! grep -q ":$p " <<< "$sockets"; then all_listening=false; break; fi
+        done
+        [ "$all_listening" = true ] && health=L1
+    fi
+    local preview
+    preview=$(kns_tsubasa_status_preview "$KNS_INSTANCE_ID" "$tag" "$port" "$end_port") || preview='{"complete":false,"serviceImpact":"unknown","resources":[]}'
+    jq -c --arg version "$KNS_ADAPTER_VERSION" --arg service "$service" --arg health "$health" \
+        --argjson enabled "$enabled" --argjson installed "$installed" --argjson preview "$preview" '
+      {schema:1,adapterVersion:$version,operation:"status",
+       instance:{id,machineUuid,protocol,tag,listen,installed:$installed,enabled:$enabled,
+         installState:(if $installed then (if $enabled then "installed" else "disabled" end) else "orphaned" end),
+         serviceState:$service,healthLevel:$health,updatedAt,resources:$preview.resources,
+         uninstallPreview:{complete:$preview.complete,serviceImpact:$preview.serviceImpact}},
+       runtime:{engine:"tsubasa-tun",id:"onebox-tsubasa"}}' "$file"
+}
+
 kns_status() {
     local file="$KNS_INSTANCE_FILE" tag port service health=L0 installed=false enabled=false config_present=false manifest_enabled=false preview
     [ -f "$file" ] && [ ! -L "$file" ] || { kns_emit_result status "$KNS_INSTANCE_ID" false false not_installed unknown; return 0; }
+    if [ "$(jq -r '.protocol // empty' "$file" 2>/dev/null)" = tsubasa ]; then kns_tsubasa_status "$file"; return $?; fi
     tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
     port=$(jq -er '.listen.port | numbers' "$file") || { kns_emit_error invalid_state '实例监听端口无效。'; return 1; }
     manifest_enabled=$(jq -r 'if has("enabled") then (.enabled | tostring) else "true" end' "$file") || return 1
@@ -7581,7 +7692,9 @@ kns_request_validate() {
       (.jobId | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) and
       (.machineUuid | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) and
       (.idempotencyKey | type == "string" and test("^[A-Za-z0-9._:-]{1,256}$")) and
-      (.runtime | type == "object" and ((keys - ["engine","id"]) | length == 0) and .engine == "sing-box" and (.id | type == "string" and test("^[A-Za-z0-9_-]{1,64}$"))) and
+      (. as $root | .runtime | type == "object" and ((keys - ["engine","id"]) | length == 0) and
+        (if ($root.instance?.protocol? == "tsubasa") then .engine == "tsubasa-tun" and .id == "onebox-tsubasa"
+         else .engine == "sing-box" and .id == "onebox-main" end)) and
       (if $action == "update-script" then
          .instance == null and (.upgrade | type == "object" and ((keys - ["scriptSha256"]) | length == 0) and (.scriptSha256 | type == "string" and test("^[0-9a-f]{64}$")))
        elif $action == "update-kernel" then
@@ -7595,7 +7708,7 @@ kns_request_validate() {
          ((.instance.listenAddress // "::") | type == "string" and length > 0 and length <= 45) and
          (.instance.transport as $transport | (["tcp","udp","tcp+udp"] | index($transport)) != null) and
          (if ($action == "import" or $action == "claim") then (.instance.legacyTag | type == "string" and test("^[A-Za-z0-9._:-]{1,128}$")) else ((.instance | has("legacyTag")) | not) end) and
-         (.instance.options | type == "object" and ((keys - ["security","sni","method","alpn","allowInsecure","flow","fingerprint","spiderX","handshakeServer","handshakePort","upMbps","downMbps","obfs","obfsPassword","alterId","cipher","congestionControl","udpRelayMode"]) | length == 0))
+         (.instance.options | type == "object" and ((keys - ["security","sni","method","alpn","allowInsecure","flow","fingerprint","spiderX","handshakeServer","handshakePort","upMbps","downMbps","obfs","obfsPassword","alterId","cipher","congestionControl","udpRelayMode","endPort","transport","look","tunAddr","tsubasaVersion"]) | length == 0))
        end) and
       (.report | type == "object" and ((keys - ["callback","oneTimeToken"]) | length == 0)) and
       (.report.callback | type == "string" and test("^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/-]*$")) and
@@ -7629,6 +7742,11 @@ kns_request_validate() {
     KNS_VMESS_SECURITY=$(jq -r '.instance.options.cipher // "auto"' "$request")
     KNS_CONGESTION=$(jq -r '.instance.options.congestionControl // "bbr"' "$request")
     KNS_UDP_RELAY=$(jq -r '.instance.options.udpRelayMode // "native"' "$request")
+    KNS_TSUBASA_END_PORT=$(jq -r '.instance.options.endPort // .instance.listenPort' "$request")
+    KNS_TSUBASA_TRANSPORT=$(jq -r '.instance.options.transport // "udp"' "$request")
+    KNS_TSUBASA_LOOK=$(jq -r '.instance.options.look // "quic"' "$request")
+    KNS_TUN_ADDR=$(jq -r '.instance.options.tunAddr // "10.9.0.1/24"' "$request")
+    KNS_TSUBASA_VERSION=$(jq -r '.instance.options.tsubasaVersion // "310.34"' "$request")
     KNS_LEGACY_TAG=$(jq -r '.instance.legacyTag // empty' "$request")
     KNS_CALLBACK_URL=$(jq -r '.report.callback' "$request")
     KNS_CALLBACK_TOKEN=$(jq -r '.report.oneTimeToken' "$request")
@@ -7648,9 +7766,10 @@ kns_request_validate() {
       vless:reality:tcp) ;;
       hysteria2::udp) ;;
       tuic::udp|anytls::tcp|trojan::tcp|vmess::tcp|shadowsocks::tcp+udp) ;;
+      tsubasa::udp|tsubasa:quic:udp|tsubasa:none:udp) ;;
       *) kns_emit_error unsupported_protocol '协议、传输类型不受支持或不匹配。'; return 1 ;;
     esac
-    case "$KNS_PROTOCOL" in vless|hysteria2|tuic|anytls|shadowsocks|trojan|vmess) ;; *) kns_emit_error unsupported_protocol '不支持该协议。'; return 1 ;; esac
+    case "$KNS_PROTOCOL" in vless|hysteria2|tuic|anytls|shadowsocks|trojan|vmess|tsubasa) ;; *) kns_emit_error unsupported_protocol '不支持该协议。'; return 1 ;; esac
     case "$KNS_PROTOCOL" in
       vless)
         if [ -z "$KNS_SNI" ]; then
@@ -7658,8 +7777,38 @@ kns_request_validate() {
         fi
         valid_host "$KNS_SNI" || { kns_emit_error invalid_request 'Reality SNI 必须是有效域名。'; return 1; } ;;
       hysteria2|tuic|anytls|trojan|vmess)
-        valid_host "$KNS_SNI" || { kns_emit_error invalid_request '该协议需要有效的 TLS SNI 域名。'; return 1; } ;;
+        if [ -z "$KNS_SNI" ]; then
+            resolve_reality_sni KNS_SNI || { kns_emit_error sni_selection_failed 'OneBox 无法自动优选 TLS SNI。'; return 1; }
+        fi
+        valid_host "$KNS_SNI" || { kns_emit_error invalid_request 'TLS SNI 必须是有效域名。'; return 1; } ;;
+      tsubasa)
+        case "$KNS_LISTEN_ADDR" in '::'|'0.0.0.0') ;; *) kns_emit_error invalid_request 'Tsubasa 必须监听 :: 或 0.0.0.0。'; return 1 ;; esac
+        case "$KNS_TSUBASA_TRANSPORT" in udp|auto) ;; *) kns_emit_error invalid_request 'Tsubasa transport 只支持 udp 或 auto。'; return 1 ;; esac
+        case "$KNS_TSUBASA_LOOK" in quic|off) ;; *) kns_emit_error invalid_request 'Tsubasa look 只支持 quic 或 off。'; return 1 ;; esac
+        if [ "$KNS_TSUBASA_LOOK" = off ]; then
+            [ -z "$KNS_SNI" ] || { kns_emit_error invalid_request 'Tsubasa look=off 时不使用 SNI。'; return 1; }
+            [ "$KNS_SECURITY" != quic ] || { kns_emit_error invalid_request 'Tsubasa look=off 不接受 quic security。'; return 1; }
+        else
+            [ "$KNS_SECURITY" != none ] || { kns_emit_error invalid_request 'Tsubasa look=quic 需要 quic security。'; return 1; }
+            if [ -z "$KNS_SNI" ]; then
+                local tsubasa_try
+                for tsubasa_try in 1 2 3; do
+                    resolve_reality_sni KNS_SNI || { kns_emit_error sni_selection_failed 'OneBox 无法自动优选 Tsubasa SNI。'; return 1; }
+                    tsubasa_sni_allowed_host "$KNS_SNI" && break
+                    KNS_SNI=""
+                done
+            fi
+            tsubasa_sni_allowed_host "$KNS_SNI" || { kns_emit_error invalid_request 'Tsubasa 需要有效的 QUIC SNI，且禁止 cloudflare.com。'; return 1; }
+        fi
+        valid_tsubasa_ports "$KNS_LISTEN_PORT" "$KNS_TSUBASA_END_PORT" || { kns_emit_error invalid_request 'Tsubasa 端口范围最多 64 个连续端口。'; return 1; }
+        valid_tun_addr "$KNS_TUN_ADDR" || { kns_emit_error invalid_request 'Tsubasa TUN CIDR 无效。'; return 1; }
+        tsubasa_version_supported "$KNS_TSUBASA_VERSION" || { kns_emit_error invalid_request 'Tsubasa 版本须为 310.34 或更新版本。'; return 1; } ;;
     esac
+    if [ "$KNS_PROTOCOL" != tsubasa ]; then
+        if jq -e '.instance.options | has("endPort") or has("transport") or has("look") or has("tunAddr") or has("tsubasaVersion")' "$KNS_REQUEST_FILE" >/dev/null 2>&1; then
+            kns_emit_error invalid_request 'Tsubasa 专属选项不能用于其他协议。'; return 1
+        fi
+    fi
     if [ "$KNS_PROTOCOL" = shadowsocks ]; then
         case "$KNS_METHOD" in aes-128-gcm|aes-256-gcm|chacha20-ietf-poly1305|2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305) ;; *) kns_emit_error invalid_request 'Shadowsocks method 不受支持。'; return 1 ;; esac
     fi
@@ -7809,13 +7958,14 @@ kns_generate_node() {
 }
 
 kns_callback() {
-    local payload conf response http_code
+    local payload conf response http_code engine
+    engine=$(kns_runtime_engine "$KNS_CLIENT_PROTOCOL") || return 1
     payload=$(mktemp "$KNS_REQUEST_DIR/.callback.XXXXXX") || return 1; SB_OWNED_TEMP_FILES+=("$payload"); chmod 600 "$payload" || return 1
     conf=$(mktemp "$KNS_REQUEST_DIR/.curl.XXXXXX") || return 1; SB_OWNED_TEMP_FILES+=("$conf"); chmod 600 "$conf" || return 1
     response=$(mktemp "$KNS_REQUEST_DIR/.ack.XXXXXX") || return 1; SB_OWNED_TEMP_FILES+=("$response"); chmod 600 "$response" || return 1
     jq -cn --arg job "$KNS_JOB_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" --arg command "$KNS_COMMAND" \
-        --arg version "$KNS_ADAPTER_VERSION" --argjson node "${KNS_CLIENT:-null}" --argjson operation "${KNS_OPERATION_RESULT:-null}" \
-        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",runtime:{id:$runtime,engine:"sing-box"},instances:(if ($command == "uninstall" or $command == "update-script" or $command == "update-kernel") then [] else [$node] end),operationResult:$operation,artifactVersion:$version}' > "$payload" || return 1
+        --arg engine "$engine" --arg version "$KNS_ADAPTER_VERSION" --argjson node "${KNS_CLIENT:-null}" --argjson operation "${KNS_OPERATION_RESULT:-null}" \
+        '{schema:1,jobId:$job,machineUuid:$machine,status:"succeeded",runtime:{id:$runtime,engine:$engine},instances:(if ($command == "uninstall" or $command == "update-script" or $command == "update-kernel") then [] else [$node] end),operationResult:$operation,artifactVersion:$version}' > "$payload" || return 1
     printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$KNS_CALLBACK_TOKEN" > "$conf" || return 1
     http_code=$(curl --config "$conf" --proto '=https' --max-redirs 0 --fail --silent --show-error --connect-timeout 5 --max-time 15 \
         --request POST --data-binary "@$payload" --output "$response" --write-out '%{http_code}' "$KNS_CALLBACK_URL" 2>/dev/null) || return 1
@@ -7890,9 +8040,84 @@ kns_claim_legacy_config() {
     kns_emit_result claim "$KNS_INSTANCE_ID" true true installed L0
 }
 
+kns_claim_tsubasa_from_manifest() {
+    local file="$KNS_INSTANCE_FILE" tag legacy state port end_port
+    [ -f "$file" ] && [ ! -L "$file" ] || { kns_emit_error invalid_state 'Tsubasa 接管实例清单不存在。'; return 1; }
+    tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state 'Tsubasa 接管实例清单无效。'; return 1; }
+    legacy=$(jq -er '.client.legacyTag | strings' "$file") || { kns_emit_error invalid_state 'Tsubasa 接管实例缺少原始节点标识。'; return 1; }
+    [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] && [ "$legacy" = "$KNS_LEGACY_TAG" ] && [ "$(jq -r '.machineUuid' "$file")" = "$KNS_MACHINE_UUID" ] || {
+        kns_emit_error instance_conflict '该 Tsubasa KNS 实例与接管请求不匹配。'; return 1
+    }
+    tsubasa_load_state || { kns_emit_error invalid_state '无法读取 Tsubasa 状态。'; return 1; }
+    [ "$(tsubasa_state_tag 2>/dev/null || :)" = "$tag" ] || { kns_emit_error instance_conflict 'Tsubasa 状态中的 tag 与实例清单不一致。'; return 1; }
+    state=$(jq -cn --argjson full "$TSUBASA_STATE" '.node as $n | {schema:1,node:{tag:$n.tag,port:$n.port,end_port:$n.end_port,transport:$n.transport,look:$n.look,sni:($n.sni // null),tun_addr:$n.tun_addr,version:$n.version}}') || return 1
+    port=$(jq -r '.node.port' <<< "$state") || return 1
+    end_port=$(jq -r '.node.end_port' <<< "$state") || return 1
+    [ "$port" = "$KNS_LISTEN_PORT" ] && [ "$end_port" = "$KNS_TSUBASA_END_PORT" ] && [ "$(jq -r '.node.transport' <<< "$state")" = "$KNS_TSUBASA_TRANSPORT" ] && [ "$(jq -r '.node.look' <<< "$state")" = "$KNS_TSUBASA_LOOK" ] && [ "$(jq -r '.node.sni // ""' <<< "$state")" = "$KNS_SNI" ] || {
+        kns_emit_error instance_conflict '重复接管请求与已登记 Tsubasa 参数不匹配。'; return 1
+    }
+    KNS_CLIENT=$(jq -c '.client' "$file") || return 1
+    KNS_CLIENT_PROTOCOL=tsubasa
+    kns_callback || { kns_emit_error callback_failed 'Tsubasa 接管结果回调失败；现有配置未修改。'; return 1; }
+    kns_open_tsubasa_firewall "$port" "$end_port" || printf '[警告] 已接管 Tsubasa，但无法确认 UDP %s-%s 的防火墙规则。\n' "$port" "$end_port" >&2
+    kns_emit_result claim "$KNS_INSTANCE_ID" false true installed L0
+}
+
+kns_import_tsubasa_legacy() {
+    local state old_tag tag port end_port transport look sni tun_addr version security request_hash manifest tmp
+    tag="kns-${KNS_INSTANCE_ID}"
+    if [ "$KNS_COMMAND" = claim ] && [ -f "$KNS_INSTANCE_FILE" ] && [ ! -L "$KNS_INSTANCE_FILE" ]; then
+        kns_claim_tsubasa_from_manifest; return $?
+    fi
+    tsubasa_load_state || { kns_emit_error invalid_state '无法读取 Tsubasa 状态。'; return 1; }
+    tsubasa_state_present || { kns_emit_error legacy_node_not_found '指定的旧 Tsubasa 节点不存在。'; return 1; }
+    old_tag=$(tsubasa_state_tag 2>/dev/null || :) || return 1
+    [ "$old_tag" = "$KNS_LEGACY_TAG" ] || { kns_emit_error legacy_node_not_found '指定 tag 不存在对应的 Tsubasa 节点。'; return 1; }
+    [ "$old_tag" != "$tag" ] || { kns_emit_error instance_conflict '旧 Tsubasa tag 与新的 KNS tag 冲突。'; return 1; }
+    [ ! -e "$KNS_INSTANCE_FILE" ] && [ ! -L "$KNS_INSTANCE_FILE" ] || { kns_emit_error instance_conflict 'KNS 实例清单已存在，不能再次接管。'; return 1; }
+    [ -s "$TSUBASA_CONFIG_FILE" ] && [ ! -L "$TSUBASA_CONFIG_FILE" ] || { kns_emit_error legacy_node_not_found '旧 Tsubasa 配置不存在。'; return 1; }
+    load_secrets || { kns_emit_error secrets_unreadable '无法读取 Tsubasa 本地密钥。'; return 1; }
+    [ -n "${TSUBASA_PASSWORD:-}" ] || { kns_emit_error invalid_legacy_node '旧 Tsubasa 密码缺失。'; return 1; }
+    state=$(jq -c '.node as $n | {schema:1,node:{tag:$n.tag,port:$n.port,end_port:$n.end_port,transport:$n.transport,look:$n.look,sni:($n.sni // null),tun_addr:$n.tun_addr,version:$n.version}}' <<< "$TSUBASA_STATE") || return 1
+    port=$(jq -r '.node.port' <<< "$state") || return 1
+    end_port=$(jq -r '.node.end_port' <<< "$state") || return 1
+    transport=$(jq -r '.node.transport' <<< "$state") || return 1
+    look=$(jq -r '.node.look' <<< "$state") || return 1
+    sni=$(jq -r '.node.sni // ""' <<< "$state") || return 1
+    tun_addr=$(jq -r '.node.tun_addr' <<< "$state") || return 1
+    version=$(jq -r '.node.version' <<< "$state") || return 1
+    security=$(if [ "$look" = quic ]; then printf quic; else printf none; fi)
+    [ "$KNS_PROTOCOL" = tsubasa ] && [ "$KNS_LISTEN_PORT" = "$port" ] && [ "$KNS_TSUBASA_END_PORT" = "$end_port" ] && [ "$KNS_TSUBASA_TRANSPORT" = "$transport" ] && [ "$KNS_TSUBASA_LOOK" = "$look" ] && [ "$KNS_TUN_ADDR" = "$tun_addr" ] && [ "$KNS_TSUBASA_VERSION" = "$version" ] && [ "$KNS_SNI" = "$sni" ] && { [ -z "$KNS_SECURITY" ] || [ "$KNS_SECURITY" = "$security" ]; } || {
+        kns_emit_error legacy_node_changed 'Tsubasa 节点配置与最近一次发现结果不一致，请重新扫描。'; return 1
+    }
+    backup_config || { kns_emit_error transaction_failed '无法创建 Tsubasa 接管事务备份。'; return 1; }
+    CONFIG_TX_TSUBASA_CHANGED=1
+    state=$(jq --arg tag "$tag" '.node.tag=$tag' <<< "$state") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
+    tsubasa_render_config "$TSUBASA_CONFIG_FILE" "$state" "$TSUBASA_PASSWORD" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error node_generation_failed '无法生成 Tsubasa 配置。'; return 1; }
+    tsubasa_validate_config "$TSUBASA_CONFIG_FILE" 127.0.0.1 || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error config_invalid 'Tsubasa 配置校验失败。'; return 1; }
+    tsubasa_write_state "$state" && tsubasa_restart_service || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error service_reload_failed 'Tsubasa 接管后启动失败，已尝试回滚。'; return 1; }
+    KNS_CLIENT=$(kns_tsubasa_client_json "$KNS_INSTANCE_ID" "$state" "$TSUBASA_PASSWORD" "$tag" "$old_tag") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
+    KNS_CLIENT_PROTOCOL=tsubasa
+    request_hash=$(jq -cS '{machineUuid,runtime,instance}' "$KNS_REQUEST_FILE" | sha256sum | awk '{print $1}') || return 1
+    mkdir -p "$KNS_INSTANCES_DIR" && chmod 700 "$KNS_STATE_DIR" "$KNS_INSTANCES_DIR" || return 1
+    manifest=$(jq -cn --arg id "$KNS_INSTANCE_ID" --arg machine "$KNS_MACHINE_UUID" --arg runtime "$KNS_RUNTIME_ID" \
+        --arg tag "$tag" --arg legacy "$old_tag" --arg hash "$request_hash" --arg key "$KNS_IDEMPOTENCY_KEY" \
+        --arg timestamp "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson listen "$(kns_tsubasa_listen_json "$port" "$end_port")" \
+        --argjson state "$state" --argjson client "$KNS_CLIENT" '
+        {schema:1,id:$id,machineUuid:$machine,runtimeId:$runtime,protocol:"tsubasa",tag:$tag,
+         requestHash:$hash,idempotencyKey:$key,lastAction:"claim",listen:$listen,tsubasa:$state,client:$client,enabled:true,updatedAt:$timestamp}') || return 1
+    tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || return 1
+    if ! printf '%s\n' "$manifest" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$KNS_INSTANCE_FILE"; then rm -f "$tmp"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error state_write_failed '无法提交 Tsubasa 接管实例清单。'; return 1; fi
+    if ! kns_callback; then restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error callback_failed 'Tsubasa 接管回调失败，已尝试回滚。'; return 1; fi
+    kns_commit_after_callback
+    kns_open_tsubasa_firewall "$port" "$end_port" || printf '[警告] Tsubasa 已接管，但无法确认 UDP %s-%s 的防火墙规则。\n' "$port" "$end_port" >&2
+    kns_emit_result claim "$KNS_INSTANCE_ID" true true installed L0
+}
+
 kns_import_legacy() {
     local matches inbound type port transport security sni cert_path method uuid password flow short_id public_key allow_insecure=false
     local pub_var user_count
+    if [ "$KNS_PROTOCOL" = tsubasa ]; then kns_import_tsubasa_legacy; return $?; fi
     [ -n "$KNS_LEGACY_TAG" ] || { kns_emit_error invalid_request '旧节点操作必须指定 tag。'; return 1; }
     kns_require_no_hopping "$KNS_LEGACY_TAG" "kns-${KNS_INSTANCE_ID}" || return 1
     if [ "$KNS_COMMAND" = claim ] && [ -f "$KNS_INSTANCE_FILE" ] && [ ! -L "$KNS_INSTANCE_FILE" ]; then
@@ -7982,6 +8207,24 @@ kns_open_instance_firewall() {
     esac
 }
 
+kns_open_tsubasa_firewall() {
+    local start="$1" end="$2" p failed=0
+    for ((p=start; p<=end; p++)); do
+        open_fw_port "$p" udp || failed=1
+    done
+    return "$failed"
+}
+
+kns_close_tsubasa_firewall() {
+    local start="$1" end="$2" p failed=0
+    for ((p=start; p<=end; p++)); do
+        if kns_config_transport_references "$p" udp >/dev/null 2>&1; then
+            if close_fw_port "$p" udp && remove_fw_record "$p" udp; then :; else failed=1; fi
+        fi
+    done
+    return "$failed"
+}
+
 kns_close_instance_firewall() {
     local port="$1" network="$2" proto failed=0
     case "$network" in tcp|udp) set -- "$network" ;; tcp+udp) set -- tcp udp ;; *) return 1 ;; esac
@@ -8012,8 +8255,158 @@ kns_commit_after_callback() {
     return 0
 }
 
+kns_tsubasa_manifest_json() {
+    local id="$1" machine="$2" runtime="$3" tag="$4" state="$5" password="$6" hash="$7" key="$8" action="$9" enabled="${10}" legacy="${11:-}"
+    local port end_port listen_json client
+    port=$(jq -r '.node.port' <<< "$state") || return 1
+    end_port=$(jq -r '.node.end_port' <<< "$state") || return 1
+    listen_json=$(kns_tsubasa_listen_json "$port" "$end_port") || return 1
+    client=$(kns_tsubasa_client_json "$id" "$state" "$password" "$tag" "$legacy") || return 1
+    jq -cn --arg id "$id" --arg machine "$machine" --arg runtime "$runtime" --arg tag "$tag" \
+        --arg hash "$hash" --arg key "$key" --arg action "$action" --arg timestamp "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        --argjson listen "$listen_json" --argjson state "$state" --argjson client "$client" --argjson enabled "$enabled" '
+      {schema:1,id:$id,machineUuid:$machine,runtimeId:$runtime,protocol:"tsubasa",tag:$tag,
+       requestHash:$hash,idempotencyKey:$key,lastAction:$action,listen:$listen,tsubasa:$state,client:$client,
+       enabled:$enabled,updatedAt:$timestamp}'
+}
+
+kns_tsubasa_apply() {
+    KNS_INSTANCE_FILE=$(kns_instance_file "$KNS_INSTANCE_ID")
+    local tag="kns-${KNS_INSTANCE_ID}" file="$KNS_INSTANCE_FILE" request_hash old_hash old_tag old_action
+    local old_port=0 old_end=0 old_enabled=true existing_manifest=false
+    local port="$KNS_LISTEN_PORT" end_port="$KNS_TSUBASA_END_PORT" transport="$KNS_TSUBASA_TRANSPORT"
+    local look="$KNS_TSUBASA_LOOK" sni="$KNS_SNI" tun_addr="$KNS_TUN_ADDR" wanted="$KNS_TSUBASA_VERSION"
+    local pass="" current_pass="" installed_version state candidate manifest tmp desired_enabled=true
+    local current_active=false try p conflict
+    tsubasa_load_state || { kns_emit_error invalid_state '无法读取现有 Tsubasa 状态。'; return 1; }
+    request_hash=$(jq -cS '{machineUuid,runtime,instance}' "$KNS_REQUEST_FILE" | sha256sum | awk '{print $1}') || { kns_emit_error invalid_request '无法计算请求摘要。'; return 1; }
+    if [ -f "$file" ] && [ ! -L "$file" ]; then
+        existing_manifest=true
+        old_tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state 'Tsubasa 实例登记文件无效。'; return 1; }
+        [ "$(jq -r '.machineUuid' "$file")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict 'instance id 已绑定到另一台机器。'; return 1; }
+        [ "$old_tag" = "$tag" ] || { kns_emit_error instance_conflict '实例 tag 与确定性 KNS tag 不一致。'; return 1; }
+        old_hash=$(jq -r '.requestHash // empty' "$file") || return 1
+        old_action=$(jq -r '.lastAction // empty' "$file") || return 1
+        old_port=$(jq -r '.listen.port // 0' "$file") || return 1
+        old_end=$(jq -r '.listen.endPort // .listen.port // 0' "$file") || return 1
+        old_enabled=$(jq -r 'if has("enabled") then (.enabled|tostring) else "true" end' "$file") || return 1
+        if [ "$(jq -r '.idempotencyKey // empty' "$file")" = "$KNS_IDEMPOTENCY_KEY" ] && { [ "$request_hash" != "$old_hash" ] || [ "$old_action" != "$KNS_COMMAND" ]; }; then
+            kns_emit_error idempotency_conflict '相同 idempotencyKey 不能用于不同的 Tsubasa 配置。'; return 1
+        fi
+        if [ "$KNS_COMMAND" = install ] && [ "$request_hash" != "$old_hash" ]; then
+            kns_emit_error instance_conflict 'Tsubasa 实例已存在且配置不同；请使用 reconfigure。'; return 1
+        fi
+        if [ "$KNS_COMMAND" = reconfigure ]; then desired_enabled="$old_enabled"; fi
+        current_pass=$(jq -r '.client.credential.value // empty' "$file" 2>/dev/null || :)
+        if [ "$KNS_COMMAND" = install ] && [ "$request_hash" = "$old_hash" ] && [ "$(tsubasa_state_tag 2>/dev/null || :)" = "$tag" ] &&
+           [ -s "$TSUBASA_CONFIG_FILE" ] && [ "$(managed_service_state "$TSUBASA_SERVICE" 2>/dev/null || printf unknown)" = active ]; then
+            KNS_CLIENT=$(jq -c '.client' "$file") || return 1
+            KNS_CLIENT_PROTOCOL=tsubasa
+            kns_callback || { kns_emit_error callback_failed 'Tsubasa 幂等结果回调失败。'; return 1; }
+            kns_emit_result install "$KNS_INSTANCE_ID" false true installed L0; return 0
+        fi
+    elif tsubasa_state_present; then
+        kns_emit_error instance_conflict '当前主机已存在一个不由该 KNS 实例管理的 Tsubasa 节点；请先扫描并接管，或先在 OneBox 中删除。'; return 1
+    fi
+    if [ "$existing_manifest" = true ]; then
+        current_active=false
+        [ "$(managed_service_state "$TSUBASA_SERVICE" 2>/dev/null || printf unknown)" = active ] && current_active=true
+        if [ -z "$current_pass" ]; then current_pass="${TSUBASA_PASSWORD:-}"; fi
+        [ -n "$current_pass" ] || { kns_emit_error invalid_state '缺少现有 Tsubasa 密码，无法安全更新。'; return 1; }
+        pass="$current_pass"
+    else
+        pass=$(/usr/local/lib/onebox/sing-box generate rand --hex 16 2>/dev/null) || pass=$(openssl rand -hex 16 2>/dev/null) || {
+            kns_emit_error dependency_missing '无法生成 Tsubasa 密码。'; return 1
+        }
+    fi
+    [[ "$pass" != *$'\n'* && "$pass" != *$'\r'* && "$pass" != *"'"* && "$pass" =~ [^[:space:]] ]] || { kns_emit_error invalid_request 'Tsubasa 密码无效。'; return 1; }
+    case "$transport" in udp|auto) ;; *) kns_emit_error invalid_request 'Tsubasa transport 只支持 udp 或 auto。'; return 1 ;; esac
+    case "$look" in quic|off) ;; *) kns_emit_error invalid_request 'Tsubasa look 只支持 quic 或 off。'; return 1 ;; esac
+    valid_tsubasa_ports "$port" "$end_port" || { kns_emit_error invalid_request 'Tsubasa 端口范围最多 64 个连续端口。'; return 1; }
+    valid_tun_addr "$tun_addr" || { kns_emit_error invalid_request 'Tsubasa TUN 地址无效。'; return 1; }
+    tsubasa_version_supported "$wanted" || { kns_emit_error invalid_request 'Tsubasa 版本须为 310.34 或更新版本。'; return 1; }
+    if [ "$look" = off ]; then sni=""; else
+        if [ -z "$sni" ]; then
+            for try in 1 2 3; do
+                resolve_reality_sni sni || { kns_emit_error sni_selection_failed 'OneBox 无法自动优选 Tsubasa SNI。'; return 1; }
+                tsubasa_sni_allowed_host "$sni" && break
+                sni=""
+            done
+        fi
+        tsubasa_sni_allowed_host "$sni" || { kns_emit_error invalid_request 'Tsubasa 需要有效的 QUIC SNI，且禁止 cloudflare.com。'; return 1; }
+    fi
+    for ((p=port; p<=end_port; p++)); do
+        conflict=$(kns_config_transport_references "$p" udp) || { kns_emit_error config_invalid '无法核对 Tsubasa UDP 端口冲突。'; return 1; }
+        [ "$conflict" = 0 ] || { kns_emit_error port_in_use "Tsubasa UDP 端口 $p 与现有 sing-box 节点冲突。"; return 1; }
+    done
+    if [ "$existing_manifest" = false ]; then
+        tsubasa_check_port_range "$port" "$end_port" || { kns_emit_error port_in_use 'Tsubasa UDP 端口已被占用或保留。'; return 1; }
+        tsubasa_install_dependencies || { kns_emit_error dependency_missing 'Tsubasa 依赖安装失败。'; return 1; }
+        tsubasa_preflight "$tun_addr" || { kns_emit_error environment_unsupported '当前环境不支持 Tsubasa TUN 网关。'; return 1; }
+    else
+        if [ "$port" != "$old_port" ] || [ "$end_port" != "$old_end" ]; then
+            tsubasa_check_edited_port_range "$port" "$end_port" "$old_port" "$old_end" "$tag" || { kns_emit_error port_in_use 'Tsubasa 新端口已被占用。'; return 1; }
+        fi
+        tsubasa_install_dependencies || { kns_emit_error dependency_missing 'Tsubasa 依赖安装失败。'; return 1; }
+        if [ "$current_active" = false ] && [ "$desired_enabled" = true ]; then
+            tsubasa_preflight "$tun_addr" || { kns_emit_error environment_unsupported '当前环境不支持 Tsubasa TUN 网关。'; return 1; }
+        fi
+    fi
+    installed_version=$(tsubasa_install_binary "$wanted") || { kns_emit_error tsubasa_install_failed 'Tsubasa 二进制安装或校验失败。'; return 1; }
+    state=$(tsubasa_build_state "$tag" "$port" "$end_port" "$transport" "$look" "$sni" "$tun_addr" "$installed_version") || return 1
+    tsubasa_validate_state_json "$state" || { kns_emit_error invalid_request 'Tsubasa 节点参数无效。'; return 1; }
+    candidate=$(mktemp "$CONFIG_DIR/.tsubasa-config.XXXXXX") || { kns_emit_error state_write_failed '无法创建 Tsubasa 配置临时文件。'; return 1; }
+    SB_OWNED_TEMP_FILES+=("$candidate")
+    tsubasa_render_config "$candidate" "$state" "$pass" || { rm -f "$candidate"; return 1; }
+    tsubasa_validate_config "$candidate" 127.0.0.1 || { rm -f "$candidate"; kns_emit_error config_invalid 'Tsubasa 配置校验失败。'; return 1; }
+    backup_config || { rm -f "$candidate"; kns_emit_error transaction_failed '无法创建 Tsubasa 事务备份。'; return 1; }
+    CONFIG_TX_TSUBASA_CHANGED=1
+    load_secrets || { rm -f "$candidate"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error secrets_unreadable '无法读取 OneBox 本地密钥。'; return 1; }
+    if [ "${TSUBASA_PASSWORD:-}" != "$pass" ] && ! save_secret TSUBASA_PASSWORD "$pass"; then
+        rm -f "$candidate"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_emit_error state_write_failed '无法保存 Tsubasa 密码。'; return 1
+    fi
+    if ! tsubasa_write_state "$state" || ! mv -f "$candidate" "$TSUBASA_CONFIG_FILE" || ! chmod 600 "$TSUBASA_CONFIG_FILE"; then
+        rm -f "$candidate"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_emit_error state_write_failed '无法写入 Tsubasa 状态或配置。'; return 1
+    fi
+    if [ "$desired_enabled" = true ]; then
+        if ! tsubasa_restart_service; then
+            restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+            kns_emit_error service_reload_failed 'Tsubasa 服务启动失败，已尝试回滚。'; return 1
+        fi
+    else
+        tsubasa_write_service "$tag" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
+        tsubasa_stop_runtime || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
+    fi
+    manifest=$(kns_tsubasa_manifest_json "$KNS_INSTANCE_ID" "$KNS_MACHINE_UUID" "$KNS_RUNTIME_ID" "$tag" "$state" "$pass" "$request_hash" "$KNS_IDEMPOTENCY_KEY" "$KNS_COMMAND" "$desired_enabled") || {
+        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1
+    }
+    mkdir -p "$KNS_INSTANCES_DIR" && chmod 700 "$KNS_STATE_DIR" "$KNS_INSTANCES_DIR" || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
+    tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
+    if ! printf '%s\n' "$manifest" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$file"; then
+        rm -f "$tmp"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_emit_error state_write_failed '无法原子提交 Tsubasa 实例清单。'; return 1
+    fi
+    KNS_CLIENT=$(jq -c '.client' <<< "$manifest") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
+    KNS_CLIENT_PROTOCOL=tsubasa
+    if ! kns_callback; then
+        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_emit_error callback_failed 'Tsubasa 节点数据回调失败；安装事务已尝试回滚。'; return 1
+    fi
+    kns_commit_after_callback
+    if [ "$existing_manifest" = true ] && { [ "$old_port" != "$port" ] || [ "$old_end" != "$end_port" ]; }; then
+        kns_close_tsubasa_firewall "$old_port" "$old_end" || printf '[警告] 旧 Tsubasa UDP 端口防火墙规则未能全部清理。\n' >&2
+    fi
+    if [ "$desired_enabled" = true ]; then
+        kns_open_tsubasa_firewall "$port" "$end_port" || printf '[警告] 未能自动放行 Tsubasa UDP %s-%s；请检查系统防火墙与云安全组。\n' "$port" "$end_port" >&2
+    fi
+    kns_emit_result "$KNS_COMMAND" "$KNS_INSTANCE_ID" true true "$([ "$desired_enabled" = true ] && printf installed || printf disabled)" L0
+}
+
 kns_apply() {
     local request_hash old_hash old_tag old_action old_port old_network tmp manifest listen_json inbound_json conflict installed=false changed=true reuse_existing=0
+    if [ "$KNS_PROTOCOL" = tsubasa ]; then kns_tsubasa_apply; return $?; fi
     KNS_TAG="kns-${KNS_INSTANCE_ID}"; KNS_INSTANCE_FILE=$(kns_instance_file "$KNS_INSTANCE_ID")
     kns_require_no_hopping "$KNS_TAG" || return 1
     if [ "$KNS_NETWORK" != tcp ] && hopping_port_reserved "$KNS_LISTEN_PORT"; then
@@ -8095,8 +8488,106 @@ kns_apply() {
     kns_emit_result "$KNS_COMMAND" "$KNS_INSTANCE_ID" "$KNS_CHANGED" true installed L0
 }
 
+kns_tsubasa_uninstall() {
+    local file="$KNS_INSTANCE_FILE" tag port end_port prepared=false
+    KNS_CLIENT_PROTOCOL=tsubasa
+    if [ ! -f "$file" ] || [ -L "$file" ]; then
+        KNS_CLIENT=null
+        kns_callback || { kns_emit_error callback_failed '卸载结果回调失败。'; return 1; }
+        kns_emit_result uninstall "$KNS_INSTANCE_ID" false false not_installed unknown; return 0
+    fi
+    tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state 'Tsubasa 实例登记文件无效。'; return 1; }
+    [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] || { kns_emit_error instance_conflict '拒绝删除 tag 与 instance_id 不匹配的实例。'; return 1; }
+    [ "$(jq -r '.machineUuid' "$file")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict 'instance id 已绑定到另一台机器。'; return 1; }
+    port=$(jq -er '.listen.port | numbers' "$file") || { kns_emit_error invalid_state 'Tsubasa 监听端口无效。'; return 1; }
+    end_port=$(jq -r 'if .protocol == "tsubasa" then (.listen.endPort // .listen.port) else empty end' "$file") || return 1
+    [ -n "$end_port" ] || { kns_emit_error invalid_state 'Tsubasa 监听端口范围无效。'; return 1; }
+    tsubasa_load_state || { kns_emit_error invalid_state '无法读取 Tsubasa 状态。'; return 1; }
+    backup_config || { kns_emit_error transaction_failed '无法创建 Tsubasa 卸载事务备份。'; return 1; }
+    CONFIG_TX_TSUBASA_CHANGED=1
+    if ! tsubasa_remove_service; then
+        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_emit_error service_reload_failed 'Tsubasa 服务停止或移除失败，已尝试回滚。'; return 1
+    fi
+    if ! rm -f -- "$TSUBASA_STATE_FILE" "$TSUBASA_CONFIG_FILE" || ! remove_secret TSUBASA_PASSWORD || ! rm -f -- "$file"; then
+        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_emit_error state_write_failed '无法完整移除 Tsubasa 状态与清单，已尝试回滚。'; return 1
+    fi
+    KNS_CLIENT=null
+    if ! kns_callback; then
+        restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_emit_error callback_failed 'Tsubasa 卸载回调失败；安装事务已尝试回滚。'; return 1
+    fi
+    kns_commit_after_callback
+    kns_close_tsubasa_firewall "$port" "$end_port" || printf '[警告] Tsubasa 已卸载，但 UDP %s-%s 防火墙规则未能全部清理；请检查 OneBox 端口记录。\n' "$port" "$end_port" >&2
+    kns_emit_result uninstall "$KNS_INSTANCE_ID" true false not_installed unknown
+}
+
+kns_tsubasa_toggle() {
+    local file="$KNS_INSTANCE_FILE" tag port end_port enabled_now=false manifest_enabled=false service active_now=false
+    local state version conflict p tmp client
+    [ -f "$file" ] && [ ! -L "$file" ] || { kns_emit_error not_found 'Tsubasa 实例登记文件不存在。'; return 1; }
+    tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state 'Tsubasa 实例登记文件无效。'; return 1; }
+    [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] || { kns_emit_error instance_conflict '拒绝修改 tag 与 instance_id 不匹配的实例。'; return 1; }
+    [ "$(jq -r '.machineUuid' "$file")" = "$KNS_MACHINE_UUID" ] || { kns_emit_error instance_conflict 'instance id 已绑定到另一台机器。'; return 1; }
+    port=$(jq -er '.listen.port | numbers' "$file") || { kns_emit_error invalid_state 'Tsubasa 监听端口无效。'; return 1; }
+    end_port=$(jq -r '.listen.endPort // .listen.port' "$file") || return 1
+    manifest_enabled=$(jq -r 'if has("enabled") then (.enabled|tostring) else "true" end' "$file") || return 1
+    service=$(managed_service_state "$TSUBASA_SERVICE" 2>/dev/null || printf 'unknown')
+    [ "$service" = active ] && active_now=true
+    if [ "$KNS_COMMAND" = enable ] && [ "$manifest_enabled" = true ] && [ "$active_now" = true ]; then
+        KNS_CLIENT=$(jq -c '.client' "$file") || return 1; KNS_CLIENT_PROTOCOL=tsubasa
+        kns_open_tsubasa_firewall "$port" "$end_port" || printf '[警告] 无法为已启用 Tsubasa 实例放行 UDP 端口。\n' >&2
+        kns_callback || { kns_emit_error callback_failed '启用状态回调失败。'; return 1; }
+        kns_emit_result enable "$KNS_INSTANCE_ID" false true installed L0; return 0
+    fi
+    if [ "$KNS_COMMAND" = disable ] && [ "$manifest_enabled" = false ] && [ "$active_now" = false ]; then
+        KNS_CLIENT=$(jq -c '.client' "$file") || return 1; KNS_CLIENT_PROTOCOL=tsubasa
+        kns_callback || { kns_emit_error callback_failed '停用状态回调失败。'; return 1; }
+        kns_emit_result disable "$KNS_INSTANCE_ID" false true disabled L0; return 0
+    fi
+    tsubasa_load_state || { kns_emit_error invalid_state '无法读取 Tsubasa 状态。'; return 1; }
+    [ "$(tsubasa_state_tag 2>/dev/null || :)" = "$tag" ] || { kns_emit_error invalid_state 'Tsubasa 状态与实例清单不匹配。'; return 1; }
+    [ -s "$TSUBASA_CONFIG_FILE" ] && [ ! -L "$TSUBASA_CONFIG_FILE" ] || { kns_emit_error invalid_state 'Tsubasa 配置不存在。'; return 1; }
+    tsubasa_validate_config "$TSUBASA_CONFIG_FILE" 127.0.0.1 || { kns_emit_error config_invalid 'Tsubasa 配置校验失败。'; return 1; }
+    if [ "$KNS_COMMAND" = enable ]; then
+        for ((p=port; p<=end_port; p++)); do
+            conflict=$(kns_config_transport_references "$p" udp) || { kns_emit_error config_invalid '无法核对 Tsubasa UDP 端口冲突。'; return 1; }
+            [ "$conflict" = 0 ] || { kns_emit_error port_in_use "Tsubasa UDP 端口 $p 与现有 sing-box 节点冲突。"; return 1; }
+        done
+        if [ "$active_now" = false ]; then
+            tsubasa_install_dependencies || { kns_emit_error dependency_missing 'Tsubasa 依赖安装失败。'; return 1; }
+            tsubasa_preflight "$(jq -r '.node.tun_addr' <<< "$TSUBASA_STATE")" || { kns_emit_error environment_unsupported '当前环境不支持 Tsubasa TUN 网关。'; return 1; }
+        fi
+        version=$(jq -r '.node.version' <<< "$TSUBASA_STATE") || return 1
+        tsubasa_install_binary "$version" >/dev/null || { kns_emit_error tsubasa_install_failed 'Tsubasa 二进制不可用。'; return 1; }
+    fi
+    backup_config || { kns_emit_error transaction_failed '无法创建 Tsubasa 事务备份。'; return 1; }
+    CONFIG_TX_TSUBASA_CHANGED=1
+    if [ "$KNS_COMMAND" = enable ]; then
+        tsubasa_restart_service || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error service_reload_failed 'Tsubasa 启用失败，已尝试回滚。'; return 1; }
+    else
+        tsubasa_stop_runtime || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error service_reload_failed 'Tsubasa 停用失败，已尝试回滚。'; return 1; }
+    fi
+    tmp=$(mktemp "$KNS_INSTANCES_DIR/.${KNS_INSTANCE_ID}.XXXXXX") || { restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; return 1; }
+    if ! jq --argjson enabled "$([ "$KNS_COMMAND" = enable ] && printf true || printf false)" --arg action "$KNS_COMMAND" --arg timestamp "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '.enabled=$enabled | .lastAction=$action | .updatedAt=$timestamp' "$file" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$file"; then
+        rm -f "$tmp"; restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1
+        kns_emit_error state_write_failed '无法提交 Tsubasa 启停状态。'; return 1
+    fi
+    KNS_CLIENT=$(jq -c '.client' "$file") || return 1; KNS_CLIENT_PROTOCOL=tsubasa
+    if ! kns_callback; then restore_config_and_service >/dev/null 2>&1 || CONFIG_TX_BLOCKED=1; kns_emit_error callback_failed 'Tsubasa 启停回调失败，已尝试回滚。'; return 1; fi
+    kns_commit_after_callback
+    if [ "$KNS_COMMAND" = enable ]; then
+        kns_open_tsubasa_firewall "$port" "$end_port" || printf '[警告] 无法为已启用 Tsubasa 放行 UDP 端口。\n' >&2
+    else
+        kns_close_tsubasa_firewall "$port" "$end_port" || printf '[警告] 无法核对 Tsubasa 防火墙规则。\n' >&2
+    fi
+    kns_emit_result "$KNS_COMMAND" "$KNS_INSTANCE_ID" true true "$([ "$KNS_COMMAND" = enable ] && printf installed || printf disabled)" L0
+}
+
 kns_uninstall() {
     local tag type port network file manifest_enabled=false
+    if [ "$KNS_PROTOCOL" = tsubasa ]; then kns_tsubasa_uninstall; return $?; fi
     file=$(kns_instance_file "$KNS_INSTANCE_ID")
     if [ ! -f "$file" ] || [ -L "$file" ]; then
         KNS_CLIENT=null
@@ -8136,6 +8627,9 @@ kns_uninstall() {
 
 kns_toggle() {
     local file="$KNS_INSTANCE_FILE" tag enabled_now inbound tmp updated manifest_enabled port network address conflict
+    if [ -f "$file" ] && [ "$(jq -r '.protocol // empty' "$file" 2>/dev/null)" = tsubasa ]; then
+        kns_tsubasa_toggle; return $?
+    fi
     [ -f "$file" ] && [ ! -L "$file" ] || { kns_emit_error not_found '实例登记文件不存在。'; return 1; }
     tag=$(jq -er '.tag | strings' "$file") || { kns_emit_error invalid_state '实例登记文件无效。'; return 1; }
     [ "$tag" = "kns-${KNS_INSTANCE_ID}" ] || { kns_emit_error instance_conflict '拒绝修改 tag 与 instance_id 不匹配的实例。'; return 1; }
