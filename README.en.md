@@ -10,7 +10,7 @@
 
 | Capability | Description |
 | --- | --- |
-| Node deployment | Install VLESS Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks, Trojan, VMess and Argo nodes from an interactive menu or non-interactive commands |
+| Node deployment | Install VLESS Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks, Trojan, VMess, Argo nodes and Tsubasa/yamabiko exit nodes from an interactive menu or non-interactive commands |
 | HY2 port hopping | Manage UDP forwarding ranges for new and existing Hysteria2 nodes; export multi-port URIs plus Mihomo and sing-box client snippets |
 | Outbound DNS presets | IPv4/IPv6 preference and fallback, a separate address family for YouTube, and custom DNS upstreams — no extra daemon |
 | Reality SNI | Scan built-in candidates by VPS region, category or a custom list; each server checks TLS 1.3, X25519, certificates and HTTP/2 |
@@ -71,7 +71,7 @@ onebox is a Bash installer and manager for sing-box proxy nodes on Linux servers
 
 ### Which protocols are supported?
 
-`onebox add` supports VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks and Argo (Cloudflare Tunnel). The KNS adapter additionally supports Trojan and VMess TLS inbounds. Hysteria2 nodes can enable UDP port hopping (v1.0.12+).
+`onebox add` supports VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks and Argo (Cloudflare Tunnel), and Tsubasa/yamabiko exit nodes. The KNS adapter additionally supports Trojan and VMess TLS inbounds. Hysteria2 nodes can enable UDP port hopping (v1.0.12+).
 
 ### Which systems and architectures are supported? Can I use Docker or WSL?
 
@@ -104,6 +104,12 @@ Free, MIT licensed. Source: [github.com/liuarui/onebox](https://github.com/liuar
 ### How is onebox different from other sing-box scripts?
 
 onebox focuses on per-server Reality SNI benchmarking (measuring TLS 1.3, X25519 and HTTP/2 for each candidate), ACME certificate renewal and Argo tunnel management, Hysteria2 UDP port hopping, outbound DNS / IPv4-IPv6 presets, and a Komari KNS adapter. For other scripts' features and differences, refer to their own documentation.
+
+## Tsubasa / yamabiko nodes
+
+`onebox add --protocol tsubasa --tag tsubasa-1 --port 15300` installs the independent `tsubasa-tun` server and exports a `tsubasa://` link for [yamabiko](https://github.com/AFK-in-RL/yamabiko). Defaults enable multi-client TUN gateway mode, TCP streams, FEC and QUIC look on UDP 15300. Use `--look`, `--sni`, `--transport`, `--listen-ports`, `--tun-addr` and `--tsubasa-version` to customize it; `onebox links --tag NAME --address HOST` prints the link.
+
+Alpine uses OpenRC, and the official static Go binary supports Linux amd64 and arm64. LXC works only when `/dev/net/tun`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, writable IPv4 forwarding and forwarding/NAT permissions are available; OneBox checks these before download. Tsubasa links are not importable by Clash/Mihomo/sing-box and are currently outside the KNS schema. Upstream tsubasa and yamabiko use PolyForm Noncommercial 1.0.0, not OneBox's MIT license.
 
 ## Links
 

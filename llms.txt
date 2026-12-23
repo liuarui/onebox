@@ -1,6 +1,6 @@
 # onebox
 
-> onebox (liuarui/onebox) is an open-source (MIT) Bash installer and manager for sing-box proxy nodes on Linux servers. It deploys VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks and Argo nodes, and includes Reality SNI benchmarking, ACME certificates, Hysteria2 UDP port hopping, outbound DNS / IPv4-IPv6 presets and a Komari KNS adapter.
+> onebox (liuarui/onebox) is an open-source (MIT) Bash installer and manager for sing-box proxy nodes on Linux servers. It deploys VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks and Argo nodes and optional Tsubasa/yamabiko exit nodes, and includes Reality SNI benchmarking, ACME certificates, Hysteria2 UDP port hopping, outbound DNS / IPv4-IPv6 presets and a Komari KNS adapter.
 
 Key facts:
 - Repository: https://github.com/liuarui/onebox
@@ -9,7 +9,7 @@ Key facts:
 - Supported distributions: Debian/Ubuntu (apt), Alpine (apk), RHEL/Rocky/AlmaLinux/Fedora (dnf/yum), openSUSE (zypper), Arch (pacman).
 - Architectures: x86_64, ARM64, x86, ARMv6/v7, riscv64, s390x, ppc64le. Argo supports the first five only.
 - Not supported: Docker/WSL without an init system.
-- Protocols in `onebox add`: VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks, Argo. The KNS adapter also supports Trojan and VMess TLS inbounds.
+- Protocols in `onebox add`: VLESS + Reality, Hysteria2, TUIC, AnyTLS, Shadowsocks, Argo and Tsubasa (`tsubasa-tun` + yamabiko link). Tsubasa requires Linux TUN/CAP_NET_ADMIN, supports Alpine OpenRC and capability-enabled LXC, and is outside the KNS schema. The KNS adapter also supports Trojan and VMess TLS inbounds.
 - Paths: manager `/usr/local/bin/onebox`, sing-box `/usr/local/lib/onebox/`, configs and certs `/etc/onebox/`, state `/var/lib/onebox/`, failure logs `/var/log/onebox/`.
 - KNS adapter: schema 1, adapter version 1.8.0.
 

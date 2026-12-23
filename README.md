@@ -22,7 +22,7 @@ English: [README.en.md](README.en.md) · AI / LLM 摘要: [llms.txt](llms.txt)
 
 | 能力 | 说明 |
 | --- | --- |
-| 节点部署 | 交互式菜单或无交互命令安装 VLESS Reality、Hysteria2、TUIC、AnyTLS、Shadowsocks、Trojan、VMess 与 Argo 节点 |
+| 节点部署 | 交互式菜单或无交互命令安装 VLESS Reality、Hysteria2、TUIC、AnyTLS、Shadowsocks、Trojan、VMess、Argo 与 Tsubasa/Yamabiko 节点 |
 | HY2 端口跳跃 | 为新旧 Hysteria2 节点管理 UDP 转发范围，导出多端口链接、Mihomo 和 sing-box 配置 |
 | 出站分流与 DNS | IPv4/IPv6 优先回退、YouTube 独立地址族与自定义 DNS 上游，无额外常驻进程 |
 | Reality SNI | 按 VPS 出口地区、分类或自定义列表扫描；每台机器独立验证 TLS 1.3、X25519、证书与 HTTP/2 |
@@ -178,6 +178,7 @@ onebox add --protocol hysteria2 --tag hy2-1 --port 8443 --cert self
 onebox add --protocol tuic --tag tuic-1 --port 9443 --cert self
 onebox add --protocol anytls --tag anytls-1 --port 10443 --cert self
 onebox add --protocol shadowsocks --tag ss-1 --port 11443 --method aes-128-gcm
+onebox add --protocol tsubasa --tag tsubasa-1 --port 15300
 ```
 
 可选参数：
@@ -203,6 +204,57 @@ Shadowsocks 支持 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`2
 自动放行仅处理本机已识别的防火墙，云安全组需要自行配置；裸 iptables 未配置持久化时，新增规则仅在当前运行期生效。firewalld 新规则会分别写入并核验永久与运行时状态，不会全局 reload；已有永久规则会补齐当前放行，已有临时规则则复用并提示自行持久化，卸载时保留这些已有规则。
 
 新增规则会在变更前登记，部分放行失败时仍保留清理记录。iptables/ufw 查询异常或无法确认受管规则已消失时，清理返回失败并保留记录，处理后可重试。
+
+### 🪶 Tsubasa / Yamabiko
+
+`add --protocol tsubasa` 使用独立的 `tsubasa-tun` 服务端，并生成 `tsubasa://` 链接供 [Yamabiko 客户端](https://github.com/AFK-in-RL/yamabiko)导入。它不是 sing-box 协议，也不能作为 Clash、Mihomo 或 sing-box 节点导入。
+
+默认配置适合直接开箱使用：UDP `15300`、最多 64 个客户端的共享密码、TUN 网关、TCP streams、FEC、QUIC 握手伪装 `www.cloudflare.com`，TUN 网段 `10.9.0.1/24`。系统只增加一个由 OneBox 管理的 `tsubasa-tun` 进程，不创建 dnsmasq 等额外常驻服务。
+
+```sh
+# 默认一键部署
+onebox add --protocol tsubasa --tag tsubasa-1 --port 15300
+
+# 自定义端口范围、伪装与传输
+onebox add --protocol tsubasa --tag tsubasa-1 --port 15300 \
+  --listen-ports 15300-15307 --look quic \
+  --sni www.cloudflare.com --transport auto \
+  --tun-addr 10.9.0.1/24 --tsubasa-version 310.34
+
+# 导入 yamabiko 的正式链接
+onebox links --tag tsubasa-1 --address node.example.com
+
+# 查看、修改和删除
+onebox list
+onebox delete --tag tsubasa-1 --yes
+```
+
+菜单路径为「添加节点 → 7) Tsubasa (Yamabiko)」。「更改节点」可修改连接密码、主端口、节点名、伪装模式、QUIC SNI、`udp|auto` 传输、监听端口范围和 TUN 网段；「删除节点」会同时停止并移除服务、防火墙记录和 OneBox 状态。
+
+自定义参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--port` | `15300` | 主 UDP 端口 |
+| `--listen-ports START-END` | 主端口 | 原生多端口寻路，必须以主端口为起点，最多 64 个端口；客户端自动发现，不使用 nft 重定向 |
+| `--look` | `quic` | `quic` 或 `off`；关闭后使用密钥混淆 |
+| `--sni` | `www.cloudflare.com` | 仅 QUIC 模式使用 |
+| `--transport` | `udp` | `auto` 同时监听 UDP 与 fake-TCP，客户端可自动回退 |
+| `--tun-addr` | `10.9.0.1/24` | IPv4 TUN 网段；可附加 IPv6 第二网段，如 `10.9.2.1/24,fd09::1/64` |
+| `--tsubasa-version` | `310.34` | 最低 `310.34`，也可用 `latest` |
+
+默认固定 `310.34`，因为 OneBox 使用该版本起正式提供的 `tsubasa-tun -link` 生成链接。服务端监听端口范围由客户端自动寻路；不要手工添加附件旧脚本里的非标准 `hop=` 查询参数。Yamabiko 的正式流程是导入 `tsubasa://` 链接或订阅，并在启动日志中确认出现 `the exit takes streams`。
+
+**Alpine 与 LXC 边界**
+
+- Alpine 使用 OpenRC 路径，官方 `tsubasa-tun` Linux 发行物是静态 Go 二进制；OneBox 会按需安装 `iproute2`、`sysctl` 和 `iptables`（已有 `nft` 时也可使用）。架构仅支持 `amd64` 与 `arm64`。
+- Tsubasa VPN 模式必须创建 TUN。LXC 需要把 `/dev/net/tun` 映射进容器，并允许 `CAP_NET_ADMIN`、`CAP_NET_RAW`、写入 `/proc/sys/net/ipv4/ip_forward` 以及设置转发/NAT。具备这些权限的特权或已配置 LXC 可以运行；普通无特权 LXC、只读 `/proc/sys` 或被 device cgroup 拦截的容器会在下载前失败并说明缺失项。
+- `onebox doctor` 会检查 Tsubasa 二进制、配置解析、`/dev/net/tun`、服务监听和 `tsub0`。`onebox status` 只报告服务状态；容器宿主侧的安全组、上游路由和云防火墙仍需放行所选 UDP 端口/范围。
+- 共享链接当前按 OneBox 多客户端模式自动分配 IPv4 TUN 地址。选择双栈服务端地址时，310.34 的共享链接仍只携带 IPv4 自动分配信息；IPv6 客户端配置需在 yamabiko 中按其上游文档配置 `tun-addr`。
+
+> **上游许可证**：`tsubasa` 与 `yamabiko` 采用 PolyForm Noncommercial License 1.0.0，不是 OneBox 的 MIT 许可证，也不能据此视为可商用。OneBox 只从 AFK-in-RL/tsubasa 官方 GitHub Release 下载经 SHA-256 校验的二进制；使用者需要自行遵守上游许可。Tsubasa 当前仍是自定义握手，未经独立安全审计，应按上游文档将其视为私密链路保护工具。
+
+此节点独立于 sing-box，因此当前不会出现在 KNS schema 1 的节点发现与订阅中；可使用 `onebox links --tag NAME` 或 `onebox list` 单独发布。
 
 ### 🔀 Hysteria2 端口跳跃
 

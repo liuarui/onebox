@@ -2,6 +2,13 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.14] - 2026-12-23
+
+- Add managed Tsubasa server nodes for yamabiko clients through `onebox add --protocol tsubasa` and menu option 7, with `tsubasa://` link export, list/edit/delete, status/doctor, firewall and uninstall integration.
+- Ship defaults for UDP 15300, multi-client TUN gateway, TCP streams, FEC and QUIC look; allow custom SNI, look mode, UDP/fake-TCP transport, native multi-port discovery (up to 64 ports), TUN CIDR and pinned release version.
+- Download the official `tsubasa-tun` 310.34+ Linux amd64/arm64 release with SHA-256 verification, validate generated configuration with the upstream binary, and include Tsubasa state/config/service files in OneBox transaction rollback.
+- Support Alpine OpenRC and capability-enabled LXC environments, with preflight checks for TUN, network administration, forwarding and NAT dependencies. Document upstream PolyForm Noncommercial licensing and standalone KNS boundaries.
+
 ## [1.0.13] - 2026-12-12
 
 - Add five outbound presets: default, prefer IPv4, prefer IPv6, IPv4 with YouTube over IPv6, and the reverse split; retain the existing IPv4-only and IPv6-only choices.

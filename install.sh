@@ -57,7 +57,7 @@ if [ "$bootstrap_needs_bash" = 1 ]; then
             if [ "$bootstrap_skip_value" = 1 ]; then bootstrap_skip_value=0; continue; fi
             case "$bootstrap_arg" in
                 doctor|status|logs) echo '[错误] 只读查看需要 Bash 4 或更高版本，请先自行安装 Bash。' >&2; exit 3 ;;
-                --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--dns-server|--firewall|--lines|--source|--hop-ports|--hop-interval|--format) bootstrap_skip_value=1 ;;
+                --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--dns-server|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--look|--tun-addr|--listen-ports|--transport|--tsubasa-version) bootstrap_skip_value=1 ;;
                 -*) ;;
                 *) break ;;
             esac
@@ -105,12 +105,20 @@ SECRETS_FILE="$CONFIG_DIR/.secrets"
 FW_PORTS_FILE="$CONFIG_DIR/.fw_ports"
 HOPPING_FILE="$CONFIG_DIR/port_hopping.json"
 HOPPING_HELPER="/usr/local/lib/onebox/port-hopping"
+TSUBASA_STATE_FILE="$CONFIG_DIR/tsubasa.json"
+TSUBASA_CONFIG_FILE="$CONFIG_DIR/tsubasa.toml"
+TSUBASA_BIN="/usr/local/lib/onebox/tsubasa-tun"
+TSUBASA_SERVICE="onebox-tsubasa"
+TSUBASA_DEFAULT_VERSION="310.34"
+TSUBASA_DEFAULT_PORT="15300"
+TSUBASA_DEFAULT_SNI="www.cloudflare.com"
+TSUBASA_DEFAULT_TUN_ADDR="10.9.0.1/24"
 ACME_HOME="/var/lib/onebox/acme"
 KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.13"
+ONEBOX_SCRIPT_VERSION="1.0.14"
 KNS_ADAPTER_VERSION="1.8.0"
 DEFAULT_SELF_SNI="www.python.org"
 MENU_RECOVERY_FAILED=76
@@ -120,6 +128,7 @@ declare -a SB_OWNED_TEMP_FILES=()
 declare -a SB_OWNED_TEMP_DIRS=()
 
 SB_SNI_PID=""
+TSUBASA_PROBE_IF=""
 run_step() {
     local label="$1" log rc=0
     shift
@@ -147,6 +156,10 @@ cleanup_on_exit() {
         restore_config_and_service || printf '事务恢复失败，备份保留: %s\n' "$CONFIG_TX_DIR" >&2
     fi
     [ -n "$KERNEL_TMP_DIR" ] && rm -rf "$KERNEL_TMP_DIR" 2>/dev/null
+    if [ -n "${TSUBASA_PROBE_IF:-}" ]; then
+        ip link del "$TSUBASA_PROBE_IF" >/dev/null 2>&1 || :
+        TSUBASA_PROBE_IF=""
+    fi
     local owned_temp
     for owned_temp in "${SB_OWNED_TEMP_FILES[@]}"; do
         [ -n "$owned_temp" ] && rm -f -- "$owned_temp" 2>/dev/null
@@ -446,6 +459,17 @@ check_port_in_config() {
     local proto="${2:-both}"
     local exclude_tag="${3:-}"
     if [ "$proto" != tcp ] && hopping_port_reserved "$port"; then return 0; fi
+    if [ "$proto" != tcp ] && [ -f "$TSUBASA_STATE_FILE" ] && [ ! -L "$TSUBASA_STATE_FILE" ]; then
+        local ts_tag ts_start ts_end
+        IFS=$'\t' read -r ts_tag ts_start ts_end < <(
+            jq -r 'select(.schema == 1 and (.node | type) == "object") |
+              [.node.tag // "", .node.port // 0, .node.end_port // .node.port // 0] | @tsv' "$TSUBASA_STATE_FILE" 2>/dev/null
+        )
+        if [ -n "$ts_tag" ] && [ "$ts_tag" != "$exclude_tag" ] &&
+           [ "$port" -ge "$ts_start" ] && [ "$port" -le "$ts_end" ]; then
+            return 0
+        fi
+    fi
     [ -f "$CONFIG_FILE" ] || return 1
     local existing
     existing=$(jq -r --argjson p "$port" --arg ex "$exclude_tag" '
@@ -557,7 +581,7 @@ load_secrets() {
     local line key val
     for key in $(compgen -A variable); do
         case "$key" in
-            REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES|OUTBOUND_STATE) unset "$key" || return 1 ;;
+            REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES|OUTBOUND_STATE|TSUBASA_PASSWORD) unset "$key" || return 1 ;;
             REALITY_PUB_*|ARGO_IP_*|ARGO_DOMAIN_*)
                 [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN)_[0-9]+$ ]] && { unset "$key" || return 1; } ;;
         esac
@@ -569,7 +593,7 @@ load_secrets() {
         key="${BASH_REMATCH[1]}"
         val="${BASH_REMATCH[2]}"
         case "$key" in
-            REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES|OUTBOUND_STATE) ;;
+            REAL_DOMAIN|SELF_DOMAIN|REAL_CERT_OWNED|INSTALLER_SRC|CERT_TYPE|DOMAIN|ARGO_SERVICES|OUTBOUND_STATE|TSUBASA_PASSWORD) ;;
             *) [[ "$key" =~ ^(REALITY_PUB|ARGO_IP|ARGO_DOMAIN)_[0-9]+$ ]] || continue ;;
         esac
         printf -v "$key" '%s' "$val" || return 1
@@ -884,6 +908,16 @@ EOF
 hopping_check_available() {
     local tag="$1" range="$2" start="${2%-*}" end="${2#*-}" sockets endpoint p _state _recv _send _rest
     valid_hopping_range "$range" || { printf '[错误] 跳跃范围须为 START-END（1–65535，起点小于终点）。\n' >&2; return 1; }
+    if tsubasa_state_present; then
+        local ts_tag ts_start ts_end
+        if tsubasa_load_state; then
+            IFS=$'\t' read -r ts_tag ts_start ts_end < <(jq -r '.node | [.tag,.port,.end_port] | @tsv' <<< "$TSUBASA_STATE")
+            if [ -n "$ts_tag" ] && [ "$start" -le "$ts_end" ] && [ "$end" -ge "$ts_start" ]; then
+                printf '[错误] 跳跃范围与 Tsubasa 节点 %s 的 UDP 端口 %s-%s 重叠。\n' "$ts_tag" "$ts_start" "$ts_end" >&2
+                return 1
+            fi
+        fi
+    fi
     hopping_load || return 1
     if jq -e --arg tag "$tag" --argjson a "$start" --argjson b "$end" \
         'any(to_entries[]; .key != $tag and .value.start <= $b and .value.end >= $a)' <<< "$HOPPING_STATE" >/dev/null; then
@@ -1451,6 +1485,7 @@ ensure_deps() {
         pkg="$c"
         case "$c" in
             ss) case "$PACKAGE_MANAGER" in dnf|yum|zypper) pkg=iproute2; [ "$PACKAGE_MANAGER" = zypper ] || pkg=iproute ;; *) pkg=iproute2 ;; esac ;;
+            ip) case "$PACKAGE_MANAGER" in dnf|yum|zypper) pkg=iproute2; [ "$PACKAGE_MANAGER" = zypper ] || pkg=iproute ;; *) pkg=iproute2 ;; esac ;;
             crontab) case "$PACKAGE_MANAGER" in apk) pkg=dcron ;; apt-get) pkg=cron ;; *) pkg=cronie ;; esac ;;
             flock) [ "$PACKAGE_MANAGER" = apk ] && pkg=flock || pkg=util-linux ;;
             setsid) [ "$PACKAGE_MANAGER" = apk ] && pkg=util-linux-misc || pkg=util-linux ;;
@@ -1716,6 +1751,61 @@ EOF
         systemctl restart onebox || return 1
     fi
     wait_onebox_ready
+}
+
+singbox_has_inbounds() {
+    [ -f "$CONFIG_FILE" ] || return 1
+    jq -e '(.inbounds | type == "array") and (.inbounds | length > 0)' "$CONFIG_FILE" >/dev/null 2>&1
+}
+
+start_all_services() {
+    local rc=0 found=0 state
+    require_config || return 1
+    if singbox_has_inbounds; then
+        found=1
+        if service_is_active; then
+            printf '[提示] sing-box 服务已运行。\n'
+        else
+            restart_service || rc=1
+        fi
+    fi
+    if tsubasa_state_present; then
+        found=1
+        state=$(managed_service_state "$TSUBASA_SERVICE" 2>/dev/null) || state=unknown
+        if [ "$state" = active ]; then
+            printf '[提示] Tsubasa 服务已运行。\n'
+        else
+            tsubasa_restart_service || rc=1
+        fi
+    fi
+    [ "$found" = 1 ] || { printf '[错误] 未添加节点配置。\n' >&2; return 1; }
+    return "$rc"
+}
+
+stop_all_services() {
+    local rc=0
+    stop_sing_box_if_present || rc=1
+    if tsubasa_state_present || [ -e "$(tsubasa_service_unit_path 2>/dev/null)" ]; then
+        tsubasa_stop_runtime || rc=1
+    fi
+    return "$rc"
+}
+
+restart_all_services() {
+    local rc=0 found=0
+    require_config || return 1
+    if singbox_has_inbounds; then
+        found=1
+        restart_service || rc=1
+    else
+        stop_sing_box_if_present || rc=1
+    fi
+    if tsubasa_state_present; then
+        found=1
+        tsubasa_restart_service || rc=1
+    fi
+    [ "$found" = 1 ] || { printf '[错误] 未添加节点配置。\n' >&2; return 1; }
+    return "$rc"
 }
 
 get_domain() {
@@ -2975,6 +3065,716 @@ prompt_cert_type() {
     return 0
 }
 
+valid_tsubasa_version() {
+    local version="${1#v}"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([.-][A-Za-z0-9.-]+)?$ ]] &&
+        [ "${#version}" -le 40 ]
+}
+
+tsubasa_version_supported() {
+    local version="${1#v}" major minor
+    valid_tsubasa_version "$version" || return 1
+    major="${version%%.*}"
+    minor="${version#*.}"; minor="${minor%%.*}"; minor="${minor%%-*}"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
+    [ "$major" -gt 310 ] || { [ "$major" -eq 310 ] && [ "$minor" -ge 34 ]; }
+}
+
+valid_tsubasa_ports() {
+    local start="$1" end="$2"
+    [[ "$start" =~ ^[1-9][0-9]{0,4}$ && "$end" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+    [ "$start" -le 65535 ] && [ "$end" -le 65535 ] && [ "$end" -ge "$start" ] || return 1
+    [ $((end - start + 1)) -le 64 ]
+}
+
+valid_tun_addr() {
+    local value="$1" v4="" v6="" cidr ip prefix
+    case "$value" in
+        *,*,*) return 1 ;;
+        *,*) v4="${value%%,*}" v6="${value#*,}" ;;
+        *) v4="$value" ;;
+    esac
+    cidr="$v4"
+    [[ "$cidr" == */* ]] || return 1
+    ip="${cidr%/*}" prefix="${cidr##*/}"
+    [[ "$prefix" =~ ^[1-9][0-9]?$ ]] && [ "$prefix" -ge 8 ] && [ "$prefix" -le 29 ] || return 1
+    valid_outbound_dns "$ip" || return 1
+    [ -z "$v6" ] && return 0
+    cidr="$v6"
+    [[ "$cidr" == */* ]] || return 1
+    ip="${cidr%/*}" prefix="${cidr##*/}"
+    [[ "$prefix" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$prefix" -le 128 ] || return 1
+    valid_outbound_dns "$ip"
+}
+
+tsubasa_bin_version() {
+    local output version
+    [ -f "$TSUBASA_BIN" ] && [ ! -L "$TSUBASA_BIN" ] && [ -x "$TSUBASA_BIN" ] || return 1
+    output=$("$TSUBASA_BIN" -version 2>/dev/null) || return 1
+    version=$(printf '%s\n' "$output" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?([.-][A-Za-z0-9.-]+)?' | head -n 1)
+    valid_tsubasa_version "$version" || return 1
+    printf '%s\n' "$version"
+}
+
+get_latest_tsubasa_version() {
+    local body tag
+    body=$(http_get "https://api.github.com/repos/AFK-in-RL/tsubasa/releases/latest") || return 1
+    tag=$(jq -r '.tag_name // empty' <<< "$body" 2>/dev/null) || return 1
+    tag="${tag#v}"
+    valid_tsubasa_version "$tag" || return 1
+    printf '%s\n' "$tag"
+}
+
+tsubasa_install_dependencies() {
+    ensure_deps ip sysctl || return 1
+    if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
+        ensure_deps iptables || return 1
+    fi
+}
+
+tsubasa_preflight() {
+    local tun_addr="$1" probe_error
+    case "$SB_ARCH" in
+        amd64|arm64) ;;
+        *) printf '[错误] Tsubasa 官方发行包仅支持 x86_64/amd64 与 arm64/aarch64；当前架构为 %s。\n' "$ARCH" >&2; return 3 ;;
+    esac
+    [ -c /dev/net/tun ] && [ -r /dev/net/tun ] && [ -w /dev/net/tun ] || {
+        printf '[错误] 缺少可用的 /dev/net/tun；LXC 需要设备映射并授予 CAP_NET_ADMIN/CAP_NET_RAW，普通无特权容器不能部署 Tsubasa。\n' >&2
+        return 3
+    }
+    command -v ip >/dev/null 2>&1 && ip -4 route show default 2>/dev/null | grep -q . || {
+        printf '[错误] 未找到 IPv4 默认路由；Tsubasa 网关节点需要一个可用的 WAN 出口。\n' >&2
+        return 3
+    }
+    [ -e /proc/sys/net/ipv4/ip_forward ] && [ -w /proc/sys/net/ipv4/ip_forward ] || {
+        printf '[错误] /proc/sys/net/ipv4/ip_forward 不可写；请为容器或主机允许调整转发开关。\n' >&2
+        return 3
+    }
+    if ip link show tsub0 >/dev/null 2>&1; then
+        printf '[错误] 已存在 TUN 接口 tsub0；请先确认并移除其他占用该接口的 Tsubasa 实例。\n' >&2
+        return 1
+    fi
+    if ip link show tsubctlprobe >/dev/null 2>&1; then
+        printf '[错误] 检测接口 tsubctlprobe 已存在，拒绝继续探测 TUN 权限。\n' >&2
+        return 1
+    fi
+    if ! probe_error=$(ip tuntap add dev tsubctlprobe mode tun 2>&1); then
+        printf '[错误] 当前环境拒绝创建 TUN（需要 CAP_NET_ADMIN 与可用 tun 设备）：%s\n' "$probe_error" >&2
+        return 3
+    fi
+    TSUBASA_PROBE_IF=tsubctlprobe
+    if ! ip link del tsubctlprobe >/dev/null 2>&1; then
+        printf '[错误] TUN 权限探测后无法删除临时接口 tsubctlprobe，请手动检查。\n' >&2
+        return 1
+    fi
+    TSUBASA_PROBE_IF=""
+    if [[ "$tun_addr" == *,* ]] && ! command -v ip6tables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
+        printf '[错误] 双栈 TUN 网关需要 ip6tables 或 nft。\n' >&2
+        return 3
+    fi
+}
+
+tsubasa_install_binary() {
+    local wanted="${1:-$TSUBASA_DEFAULT_VERSION}" current="" arch stem d title digest actual newbin out
+    [ "$wanted" != latest ] || wanted=$(get_latest_tsubasa_version) || {
+        printf '[错误] 无法取得 Tsubasa 最新版本；请用 --tsubasa-version 指定版本。\n' >&2
+        return 1
+    }
+    wanted="${wanted#v}"
+    tsubasa_version_supported "$wanted" || {
+        printf '[错误] Tsubasa 版本须为 310.34 或更新版本（OneBox 使用正式 -link 输出）：%s\n' "$wanted" >&2
+        return 2
+    }
+    case "$SB_ARCH" in
+        amd64|arm64) arch="$SB_ARCH" ;;
+        *) printf '[错误] Tsubasa 官方发行包仅支持 amd64/arm64。\n' >&2; return 3 ;;
+    esac
+    current=$(tsubasa_bin_version 2>/dev/null || :)
+    if [ "$current" = "$wanted" ]; then printf '%s\n' "$current"; return 0; fi
+    if [ -e "$TSUBASA_BIN" ] && { [ -L "$TSUBASA_BIN" ] || [ ! -f "$TSUBASA_BIN" ]; }; then
+        printf '[错误] Tsubasa 二进制路径被非普通文件占用：%s\n' "$TSUBASA_BIN" >&2
+        return 1
+    fi
+    mkdir -p /usr/local/lib/onebox || return 1
+    d=$(mktemp -d /usr/local/lib/onebox/.tsubasa-download.XXXXXX) || return 1
+    SB_OWNED_TEMP_DIRS+=("$d")
+    stem="tsubasa-${wanted}-linux-${arch}"
+    run_step "下载 Tsubasa ${wanted} (${arch})" fetch_url \
+        "https://github.com/AFK-in-RL/tsubasa/releases/download/v${wanted}/${stem}.tar.gz" \
+        "$d/archive.tar.gz" || return 1
+    if ! http_get "https://api.github.com/repos/AFK-in-RL/tsubasa/releases/tags/v${wanted}" > "$d/release.json"; then
+        printf '[错误] 无法读取 Tsubasa 发行摘要，拒绝安装。\n' >&2
+        return 1
+    fi
+    digest=$(jq -r --arg name "${stem}.tar.gz" '.assets[]? | select(.name == $name) | .digest // empty' "$d/release.json") || return 1
+    [[ "$digest" =~ ^sha256:([0-9a-f]{64})$ ]] || {
+        printf '[错误] Tsubasa 发行资产没有可验证的 SHA-256 摘要。\n' >&2
+        return 1
+    }
+    digest="${BASH_REMATCH[1]}"
+    actual=$(sha256sum "$d/archive.tar.gz") || return 1
+    [ "${actual%% *}" = "$digest" ] || { printf '[错误] Tsubasa 下载包 SHA-256 校验失败。\n' >&2; return 1; }
+    mkdir "$d/extract" || return 1
+    run_step '解压 Tsubasa' tar -xzf "$d/archive.tar.gz" -C "$d/extract" "${stem}/tsubasa-tun" || return 1
+    newbin="$d/extract/$stem/tsubasa-tun"
+    [ -f "$newbin" ] && [ ! -L "$newbin" ] || { printf '[错误] Tsubasa 发行包未包含预期的 tsubasa-tun。\n' >&2; return 1; }
+    chmod 755 "$newbin" && chown 0:0 "$newbin" || return 1
+    out=$("$newbin" -version 2>&1) || { printf '[错误] 下载的 tsubasa-tun 无法运行。\n' >&2; return 1; }
+    case "$out" in *"$wanted"*) ;; *) printf '[错误] Tsubasa 二进制版本与目标 %s 不一致。\n' "$wanted" >&2; return 1 ;; esac
+    run_step "安装 Tsubasa ${wanted}" mv -f "$newbin" "$TSUBASA_BIN" || return 1
+    tsubasa_bin_version
+}
+
+toml_quote() {
+    jq -rn --arg value "$1" '$value | @json'
+}
+
+tsubasa_validate_config() {
+    local file="$1" address="${2:-127.0.0.1}" output
+    [ -f "$TSUBASA_BIN" ] && [ ! -L "$TSUBASA_BIN" ] && [ -x "$TSUBASA_BIN" ] || {
+        printf '[错误] 缺少可执行的 Tsubasa 程序：%s\n' "$TSUBASA_BIN" >&2
+        return 1
+    }
+    output=$("$TSUBASA_BIN" -config "$file" -link "$address" 2>&1) || {
+        printf '[错误] Tsubasa 配置校验失败：%s\n' "$output" >&2
+        return 1
+    }
+    case "$output" in tsubasa://*) ;; *) printf '[错误] Tsubasa 配置未生成有效分享链接。\n' >&2; return 1 ;; esac
+}
+
+tsubasa_render_config() {
+    local target="$1" state="$2" password="$3"
+    local port end_port transport look sni tun_addr listen look_site
+    IFS=$'\t' read -r port end_port transport look sni tun_addr < <(
+        jq -r '.node | [.port,.end_port,.transport,.look,(.sni // "-"),.tun_addr] | @tsv' <<< "$state"
+    ) || return 1
+    [ "$sni" != - ] || sni=""
+    listen=":$port"
+    [ "$end_port" = "$port" ] || listen=":$port-$end_port"
+    {
+        printf '# Managed by OneBox tsubasa v1\n'
+        printf 'mode = "server"\n'
+        printf 'listen = %s\n' "$(toml_quote "$listen")"
+        printf 'tun-addr = %s\n' "$(toml_quote "$tun_addr")"
+        printf 'gateway = true\n'
+        printf 'multi = true\n'
+        printf 'streams = true\n'
+        printf 'fec = true\n'
+        printf 'transport = %s\n' "$(toml_quote "$transport")"
+        if [ "$look" = quic ]; then
+            look_site="$sni:443"
+            printf 'look = "quic"\n'
+            printf 'look-site = %s\n' "$(toml_quote "$look_site")"
+        else
+            printf 'obfs = true\n'
+            printf 'obfs-prefix = "none"\n'
+        fi
+        printf 'password = %s\n' "$(toml_quote "$password")"
+    } > "$target" || return 1
+    chmod 600 "$target"
+}
+
+tsubasa_build_state() {
+    jq -cn \
+        --arg tag "$1" --argjson port "$2" --argjson end_port "$3" \
+        --arg transport "$4" --arg look "$5" --arg sni "$6" \
+        --arg tun_addr "$7" --arg version "$8" '
+        {schema:1,node:{
+          tag:$tag,port:$port,end_port:$end_port,transport:$transport,look:$look,
+          sni:(if $look == "quic" then $sni else null end),tun_addr:$tun_addr,version:$version
+        }}'
+}
+
+tsubasa_validate_state_json() {
+    local state="$1" tun_addr version
+    jq -ce '
+      select(type == "object" and .schema == 1 and (.node | type) == "object") |
+      .node as $node |
+      select($node.tag | type == "string" and test("^[A-Za-z0-9_-]{1,128}$")) |
+      select($node.port | type == "number" and floor == . and . >= 1 and . <= 65535) |
+      select($node.end_port | type == "number" and floor == . and . >= $node.port and . <= 65535) |
+      select($node.end_port - $node.port + 1 <= 64) |
+      select($node.transport == "udp" or $node.transport == "auto") |
+      select($node.look == "quic" or $node.look == "off") |
+      select($node.look != "quic" or ($node.sni | type == "string" and length > 0 and length <= 253)) |
+      select($node.tun_addr | type == "string" and length > 0 and length <= 100) |
+      select($node.version | type == "string" and length > 0 and length <= 40) |
+      {schema:1,node:{
+        tag:$node.tag,port:$node.port,end_port:$node.end_port,
+        transport:$node.transport,look:$node.look,
+        sni:(if $node.look == "quic" then $node.sni else null end),
+        tun_addr:$node.tun_addr,version:$node.version
+      }}
+    ' <<< "$state" >/dev/null || return 1
+    tun_addr=$(jq -r '.node.tun_addr // empty' <<< "$state") || return 1
+    version=$(jq -r '.node.version // empty' <<< "$state") || return 1
+    valid_tun_addr "$tun_addr" && tsubasa_version_supported "$version"
+}
+
+tsubasa_load_state() {
+    TSUBASA_STATE='{}'
+    [ -e "$TSUBASA_STATE_FILE" ] || [ -L "$TSUBASA_STATE_FILE" ] || return 0
+    [ -f "$TSUBASA_STATE_FILE" ] && [ ! -L "$TSUBASA_STATE_FILE" ] || {
+        printf '[错误] Tsubasa 状态文件路径异常：%s\n' "$TSUBASA_STATE_FILE" >&2
+        return 1
+    }
+    TSUBASA_STATE=$(jq -ce '
+      select(type == "object" and .schema == 1 and (.node | type) == "object") |
+      .node as $node |
+      ($node.end_port // $node.port) as $end |
+      select($node.tag | type == "string" and test("^[A-Za-z0-9_-]{1,128}$")) |
+      select($node.port | type == "number" and floor == . and . >= 1 and . <= 65535) |
+      select($end | type == "number" and floor == . and . >= $node.port and . <= 65535) |
+      select($end - $node.port + 1 <= 64) |
+      select($node.transport == "udp" or $node.transport == "auto") |
+      select($node.look == "quic" or $node.look == "off") |
+      select($node.look != "quic" or ($node.sni | type == "string" and length > 0 and length <= 253)) |
+      select($node.tun_addr | type == "string" and length > 0 and length <= 100) |
+      select($node.version | type == "string" and length > 0 and length <= 40) |
+      {schema:1,node:{
+        tag:$node.tag,port:$node.port,end_port:$end,
+        transport:$node.transport,look:$node.look,
+        sni:(if $node.look == "quic" then $node.sni else null end),
+        tun_addr:$node.tun_addr,version:$node.version
+      }}
+    ' "$TSUBASA_STATE_FILE") || {
+        printf '[错误] Tsubasa 状态文件损坏，拒绝修改：%s\n' "$TSUBASA_STATE_FILE" >&2
+        return 1
+    }
+    tsubasa_validate_state_json "$TSUBASA_STATE" || {
+        printf '[错误] Tsubasa 状态文件包含无效配置。\n' >&2
+        return 1
+    }
+}
+
+tsubasa_state_present() {
+    [ -f "$TSUBASA_STATE_FILE" ] && [ ! -L "$TSUBASA_STATE_FILE" ]
+}
+
+tsubasa_state_tag() {
+    tsubasa_load_state || return 1
+    jq -r '.node.tag // empty' <<< "$TSUBASA_STATE"
+}
+
+tsubasa_is_tag() {
+    local tag
+    tsubasa_state_present || return 1
+    tag=$(tsubasa_state_tag) || return 1
+    [ -n "$tag" ] && [ "$tag" = "$1" ]
+}
+
+tsubasa_write_state() {
+    local state="$1" tmp
+    tsubasa_validate_state_json "$state" || return 1
+    tmp=$(mktemp "${TSUBASA_STATE_FILE}.tmp.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$tmp")
+    if printf '%s\n' "$state" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$TSUBASA_STATE_FILE"; then
+        TSUBASA_STATE="$state"
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+tsubasa_check_port_range() {
+    local start="$1" end="$2" self="${3:-}" p
+    valid_tsubasa_ports "$start" "$end" || return 1
+    for ((p=start; p<=end; p++)); do
+        if check_port "$p" udp "$self"; then
+            printf '[错误] UDP 端口 %s 已被占用或保留。\n' "$p" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+tsubasa_check_edited_port_range() {
+    local new_start="$1" new_end="$2" old_start="$3" old_end="$4" tag="$5" p
+    valid_tsubasa_ports "$new_start" "$new_end" || return 1
+    for ((p=new_start; p<=new_end; p++)); do
+        if check_port_in_config "$p" udp "$tag"; then
+            printf '[错误] UDP 端口 %s 已被其他节点或端口跳跃范围占用。\n' "$p" >&2
+            return 1
+        fi
+        if { [ "$p" -lt "$old_start" ] || [ "$p" -gt "$old_end" ]; } && check_port "$p" udp "$tag"; then
+            printf '[错误] UDP 端口 %s 已被其他进程占用。\n' "$p" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+tsubasa_service_unit_path() {
+    if [ "$SERVICE_MANAGER" = openrc ]; then printf '/etc/init.d/%s\n' "$TSUBASA_SERVICE"
+    else printf '/etc/systemd/system/%s.service\n' "$TSUBASA_SERVICE"; fi
+}
+
+tsubasa_write_service() {
+    local tag="$1" unit tmp
+    unit=$(tsubasa_service_unit_path) || return 1
+    mkdir -p "${unit%/*}" || return 1
+    if [ -e "$unit" ] || [ -L "$unit" ]; then
+        [ ! -L "$unit" ] && [ -f "$unit" ] && grep -q '^# Managed by OneBox tsubasa v1$' "$unit" || {
+            printf '[错误] 服务文件路径已被其他程序占用：%s\n' "$unit" >&2
+            return 1
+        }
+    fi
+    tmp=$(mktemp "${unit}.tmp.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$tmp")
+    if [ "$SERVICE_MANAGER" = openrc ]; then
+        cat > "$tmp" <<EOF || { rm -f "$tmp"; return 1; }
+#!/sbin/openrc-run
+# Managed by OneBox tsubasa v1
+name="$TSUBASA_SERVICE"
+description="OneBox Tsubasa node $tag"
+command="$TSUBASA_BIN"
+command_args="-config $TSUBASA_CONFIG_FILE"
+command_background=true
+pidfile="/var/run/$TSUBASA_SERVICE.pid"
+rc_ulimit="-n 1048576"
+depend() { need net; }
+EOF
+        chmod 755 "$tmp"
+    else
+        cat > "$tmp" <<EOF || { rm -f "$tmp"; return 1; }
+# Managed by OneBox tsubasa v1
+[Unit]
+Description=OneBox Tsubasa node $tag
+Documentation=https://github.com/AFK-in-RL/tsubasa
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=$TSUBASA_BIN -config $TSUBASA_CONFIG_FILE
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+DeviceAllow=/dev/net/tun rw
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "$tmp"
+    fi
+    mv -f "$tmp" "$unit" || { rm -f "$tmp"; return 1; }
+    [ "$SERVICE_MANAGER" = openrc ] || systemctl daemon-reload
+}
+
+tsubasa_wait_ready() {
+    local state="$1" deadline=$((SECONDS+10)) start end pid="" state_now sockets line p found missing props
+    IFS=$'\t' read -r start end < <(jq -r '.node | [.port,.end_port] | @tsv' <<< "$state")
+    sockets=$(mktemp "${TMPDIR:-/tmp}/onebox-tsubasa-ready.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$sockets")
+    while :; do
+        state_now=$(managed_service_state "$TSUBASA_SERVICE" 2>/dev/null) || state_now=unknown
+        pid=""
+        if [ "$state_now" = active ]; then
+            if [ "$SERVICE_MANAGER" = openrc ]; then
+                [ ! -r "/var/run/$TSUBASA_SERVICE.pid" ] || IFS= read -r pid < "/var/run/$TSUBASA_SERVICE.pid"
+            else
+                props=$(systemctl show "$TSUBASA_SERVICE" -p MainPID --value 2>/dev/null) || props=""
+                pid="$props"
+            fi
+        fi
+        if [ "$state_now" = active ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+           ss -H -lunp > "$sockets" 2>/dev/null && ip link show tsub0 >/dev/null 2>&1; then
+            missing=""
+            for ((p=start; p<=end; p++)); do
+                found=0
+                while IFS= read -r line; do
+                    if [[ "$line" == *":$p "* && "$line" == *"pid=$pid,"* ]]; then found=1; break; fi
+                done < "$sockets"
+                [ "$found" = 1 ] || missing+=" $p/udp"
+            done
+            if [ -z "$missing" ]; then
+                rm -f "$sockets"
+                return 0
+            fi
+        fi
+        [ "$SECONDS" -lt "$deadline" ] || break
+        sleep 1
+    done
+    printf '[错误] Tsubasa 在 10 秒内未就绪（服务=%s，未确认:%s）。\n' "${state_now:-未知}" "${missing:- 进程/TUN}" >&2
+    if [ "$SERVICE_MANAGER" = systemd ]; then
+        printf '[提示] 查看日志：journalctl -u %s.service --no-pager -n 50\n' "$TSUBASA_SERVICE" >&2
+    fi
+    rm -f "$sockets"
+    return 1
+}
+
+tsubasa_restart_service() {
+    local tag
+    tsubasa_load_state || return 1
+    [ -s "$TSUBASA_CONFIG_FILE" ] && [ ! -L "$TSUBASA_CONFIG_FILE" ] || {
+        printf '[错误] Tsubasa 配置缺失或路径异常：%s\n' "$TSUBASA_CONFIG_FILE" >&2
+        return 1
+    }
+    tsubasa_validate_config "$TSUBASA_CONFIG_FILE" 127.0.0.1 || return 1
+    tag=$(jq -r '.node.tag' <<< "$TSUBASA_STATE") || return 1
+    tsubasa_write_service "$tag" || return 1
+    if [ "$SERVICE_MANAGER" = openrc ]; then
+        rc-update add "$TSUBASA_SERVICE" default >/dev/null 2>&1 || return 1
+        rc-service "$TSUBASA_SERVICE" restart || return 1
+    else
+        systemctl enable "$TSUBASA_SERVICE" >/dev/null 2>&1 || return 1
+        systemctl restart "$TSUBASA_SERVICE" || return 1
+    fi
+    tsubasa_wait_ready "$TSUBASA_STATE"
+}
+
+tsubasa_stop_runtime() {
+    local rc=0
+    if [ "$SERVICE_MANAGER" = openrc ]; then
+        [ -e "/etc/init.d/$TSUBASA_SERVICE" ] || return 0
+        rc-service "$TSUBASA_SERVICE" status >/dev/null 2>&1 || rc=$?
+        case "$rc" in 0) rc-service "$TSUBASA_SERVICE" stop || return 1 ;; 3) ;; *) return 1 ;; esac
+    else
+        [ "$(systemctl show "$TSUBASA_SERVICE" -p LoadState --value 2>/dev/null)" = loaded ] || return 0
+        systemctl stop "$TSUBASA_SERVICE" || return 1
+    fi
+}
+
+tsubasa_remove_service() {
+    local unit state
+    unit=$(tsubasa_service_unit_path) || return 1
+    tsubasa_stop_runtime || return 1
+    if [ "$SERVICE_MANAGER" = openrc ]; then
+        if [ -e "/etc/runlevels/default/$TSUBASA_SERVICE" ] || [ -L "/etc/runlevels/default/$TSUBASA_SERVICE" ]; then
+            rc-update del "$TSUBASA_SERVICE" default || return 1
+        fi
+    else
+        systemctl disable "$TSUBASA_SERVICE" >/dev/null 2>&1 || {
+            state=$(systemctl show "$TSUBASA_SERVICE" -p UnitFileState --value 2>/dev/null) || state=""
+            [ "$state" = disabled ] || [ "$state" = "" ] || return 1
+        }
+    fi
+    if [ -e "$unit" ] || [ -L "$unit" ]; then
+        [ ! -L "$unit" ] && [ -f "$unit" ] && grep -q '^# Managed by OneBox tsubasa v1$' "$unit" || return 1
+        rm -f -- "$unit" || return 1
+    fi
+    [ "$SERVICE_MANAGER" = openrc ] || systemctl daemon-reload || return 1
+    rm -f -- "/var/run/$TSUBASA_SERVICE.pid"
+}
+
+build_tsubasa_link() {
+    local tag="$1" address="$2" link
+    tsubasa_load_state || return 1
+    [ "$(jq -r '.node.tag' <<< "$TSUBASA_STATE")" = "$tag" ] || return 1
+    [ -n "$address" ] || { printf '[错误] 缺少 Tsubasa 连接地址。\n' >&2; return 1; }
+    [ -f "$TSUBASA_CONFIG_FILE" ] && [ ! -L "$TSUBASA_CONFIG_FILE" ] || return 1
+    link=$("$TSUBASA_BIN" -config "$TSUBASA_CONFIG_FILE" -link "$address" 2>/dev/null) || return 1
+    case "$link" in
+        tsubasa://*)
+            link="${link%%#*}#$tag"
+            printf '%s\n' "$link" ;;
+        *) return 1 ;;
+    esac
+}
+
+print_tsubasa_detail() {
+    local tag="$1" address="${CLI_ADDRESS:-}" port end_port transport look sni tun_addr version link
+    local -a fields=()
+    tsubasa_load_state || return 1
+    mapfile -t fields < <(
+        jq -r '.node | [.port,.end_port,.transport,.look,(.sni // ""),.tun_addr,.version] | .[]' <<< "$TSUBASA_STATE"
+    )
+    [ "${#fields[@]}" = 7 ] || return 1
+    port="${fields[0]}" end_port="${fields[1]}" transport="${fields[2]}" look="${fields[3]}"
+    sni="${fields[4]}" tun_addr="${fields[5]}" version="${fields[6]}"
+    if [ -z "$address" ]; then
+        IP_LOOKUP_SKIPPED=0
+        get_ip || :
+        address="$GLOBAL_IP"
+    fi
+    echo -e "\n-------------- ${YELLOW}$tag${PLAIN} -------------"
+    printf '协议 (protocol)\t\t\t= tsubasa\n'
+    printf '客户端 (client)\t\t\t= yamabiko %s\n' "$version"
+    printf '地址 (address)\t\t\t= %s\n' "${address:-<获取公网IP失败>}"
+    if [ "$end_port" = "$port" ]; then
+        printf '端口 (port)\t\t\t= %s/UDP\n' "$port"
+    else
+        printf '端口范围 (ports)\t\t= %s-%s/UDP（自动多端口寻路）\n' "$port" "$end_port"
+    fi
+    printf '传输 (transport)\t\t= %s\n' "$transport"
+    printf '伪装 (look)\t\t\t= %s\n' "$look"
+    [ "$look" != quic ] || printf '伪装域名 (sni)\t\t= %s\n' "$sni"
+    printf 'TUN 网关地址\t\t\t= %s\n' "$tun_addr"
+    printf 'TCP streams / FEC / 网关\t= 已启用\n'
+    echo -e "------------- 链接 (URL) -------------"
+    if [ -n "$address" ]; then
+        if link=$(build_tsubasa_link "$tag" "$address"); then
+            printf '%s\n' "$link"
+        else
+            printf '[错误] 生成 Tsubasa 链接失败，请执行 onebox links --tag %s --address ADDRESS。\n' "$tag" >&2
+        fi
+    else
+        printf '[提示] 未取得公网地址，请用 onebox links --tag %s --address ADDRESS。\n' "$tag"
+    fi
+}
+
+tsubasa_install_node() {
+    local port="$1" tag="$2" end_port="$3" transport="$4" look="$5" sni="$6"
+    local tun_addr="$7" wanted_version="$8" password="$9"
+    local state candidate installed_version
+    tsubasa_load_state || return 1
+    tsubasa_state_present && {
+        printf '[错误] 当前主机已有一个受管 Tsubasa 节点；请先修改或删除现有节点。\n' >&2
+        return 1
+    }
+    valid_tsubasa_ports "$port" "$end_port" || { printf '[错误] 端口范围最多 64 个端口，且起点不得大于终点。\n' >&2; return 2; }
+    valid_tun_addr "$tun_addr" || { printf '[错误] TUN 地址格式无效：%s\n' "$tun_addr" >&2; return 2; }
+    case "$transport" in udp|auto) ;; *) printf '[错误] Tsubasa 传输只能是 udp 或 auto。\n' >&2; return 2 ;; esac
+    case "$look" in quic|off) ;; *) printf '[错误] Tsubasa 伪装只能是 quic 或 off。\n' >&2; return 2 ;; esac
+    [ "$look" != quic ] || valid_host "$sni" || { printf '[错误] Tsubasa QUIC 伪装域名无效：%s\n' "$sni" >&2; return 2; }
+    tsubasa_version_supported "$wanted_version" || { printf '[错误] Tsubasa 版本须为 310.34 或更新版本：%s\n' "$wanted_version" >&2; return 2; }
+    [[ "$password" != *$'\n'* && "$password" != *$'\r'* && "$password" != *"'"* && "$password" =~ [^[:space:]] ]] || {
+        printf '[错误] Tsubasa 密码不能包含换行或单引号，且不能全为空白。\n' >&2
+        return 2
+    }
+    tsubasa_check_port_range "$port" "$end_port" || return 1
+    tsubasa_install_dependencies || return 1
+    tsubasa_preflight "$tun_addr" || return $?
+    installed_version=$(tsubasa_install_binary "$wanted_version") || return 1
+    state=$(tsubasa_build_state "$tag" "$port" "$end_port" "$transport" "$look" "$sni" "$tun_addr" "$installed_version") || return 1
+    tsubasa_validate_state_json "$state" || { printf '[错误] Tsubasa 节点参数无效。\n' >&2; return 2; }
+    candidate=$(mktemp "$CONFIG_DIR/.tsubasa-config.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$candidate")
+    tsubasa_render_config "$candidate" "$state" "$password" || { rm -f "$candidate"; return 1; }
+    tsubasa_validate_config "$candidate" 127.0.0.1 || { rm -f "$candidate"; return 1; }
+    backup_config || { rm -f "$candidate"; return 1; }
+    CONFIG_TX_TSUBASA_CHANGED=1
+    save_secret TSUBASA_PASSWORD "$password" || { rm -f "$candidate"; restore_config_and_service || return 1; return 1; }
+    if ! tsubasa_write_state "$state" || ! mv -f "$candidate" "$TSUBASA_CONFIG_FILE"; then
+        rm -f "$candidate"
+        restore_config_and_service || return 1
+        return 1
+    fi
+    if ! tsubasa_restart_service; then
+        printf '[错误] Tsubasa 服务启动失败，正在恢复原有状态。\n' >&2
+        restore_config_and_service || return 1
+        return 1
+    fi
+    commit_config || return 1
+    printf '[完成] Tsubasa 节点 %s 已创建。\n' "$tag"
+}
+
+add_tsubasa_config() {
+    local DEF_PORT="$TSUBASA_DEFAULT_PORT" PORT="" input_tag DEF_TAG HOST_NAME raw_hostname
+    local transport="${CLI_TRANSPORT:-udp}" look="${CLI_LOOK:-quic}" sni="${CLI_SNI:-$TSUBASA_DEFAULT_SNI}"
+    local tun_addr="${CLI_TUN_ADDR:-$TSUBASA_DEFAULT_TUN_ADDR}" wanted_version="${CLI_TSUBASA_VERSION:-$TSUBASA_DEFAULT_VERSION}"
+    local end_port="" advanced
+    tsubasa_load_state || return 1
+    tsubasa_state_present && {
+        printf '[错误] 当前主机已有一个受管 Tsubasa 节点；请先修改或删除现有节点。\n' >&2
+        return 1
+    }
+    if [ -n "${CLI_PORT:-}" ] && [ "$NON_INTERACTIVE" = 1 ]; then DEF_PORT="$CLI_PORT"; fi
+    while true; do
+        ask "请输入 Tsubasa UDP 监听端口 [默认: $DEF_PORT]: " PORT
+        PORT=${PORT:-$DEF_PORT}
+        if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ]; then
+            echo -e "${RED}[错误] 端口必须为 1-65535 之间的数字${PLAIN}"
+            [ "$NON_INTERACTIVE" = 0 ] || return 1
+            continue
+        fi
+        if check_port "$PORT" udp; then
+            echo -e "${RED}[错误] UDP 端口 $PORT 已被占用或保留${PLAIN}"
+            [ "$NON_INTERACTIVE" = 0 ] || return 1
+            continue
+        fi
+        break
+    done
+
+    raw_hostname=$(hostname 2>/dev/null || echo vps)
+    HOST_NAME=$(printf '%s' "$raw_hostname" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | sed 's/-\+/-/g; s/^-//; s/-$//')
+    [ -n "$HOST_NAME" ] || HOST_NAME=vps
+    DEF_TAG="tsubasa-$HOST_NAME"
+    while true; do
+        ask "请输入节点名称 [默认: $DEF_TAG]: " input_tag
+        input_tag=${input_tag:-$DEF_TAG}
+        input_tag=${input_tag// /-}
+        if [[ "$input_tag" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then break; fi
+        echo -e "${RED}[错误] 节点名称仅限字母、数字、短横线和下划线${PLAIN}" >&2
+    done
+    if jq -e --arg tag "$input_tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
+        printf '[错误] 节点名称已存在：%s\n' "$input_tag" >&2
+        return 1
+    fi
+
+    if [ "$NON_INTERACTIVE" = 0 ] && [ -z "${CLI_TUN_ADDR:-}${CLI_TRANSPORT:-}${CLI_LOOK:-}${CLI_LISTEN_PORTS:-}${CLI_TSUBASA_VERSION:-}" ]; then
+        ask '使用默认优化配置？(y/n) [默认: y]: ' advanced
+        if [[ "${advanced:-y}" != y && "${advanced:-y}" != Y ]]; then
+            while true; do
+                ask "传输方式 udp|auto [默认: udp]: " transport
+                transport=${transport:-udp}
+                case "$transport" in udp|auto) break ;; *) echo '请输入 udp 或 auto。' ;; esac
+            done
+            while true; do
+                ask "伪装方式 quic|off [默认: quic]: " look
+                look=${look:-quic}
+                case "$look" in quic|off) break ;; *) echo '请输入 quic 或 off。' ;; esac
+            done
+            if [ "$look" = quic ]; then
+                while true; do
+                    ask "QUIC 伪装域名 [默认: $TSUBASA_DEFAULT_SNI]: " sni
+                    sni=${sni:-$TSUBASA_DEFAULT_SNI}
+                    if valid_host "$sni"; then break; fi
+                    echo '域名格式无效。'
+                done
+            fi
+            ask "UDP 监听端口范围 START-END（最多 64 个端口，回车仅用主端口）: " end_port
+            if [ -n "$end_port" ]; then
+                CLI_LISTEN_PORTS="$end_port"
+            fi
+            while true; do
+                ask "TUN 网关地址 [默认: $TSUBASA_DEFAULT_TUN_ADDR]: " tun_addr
+                tun_addr=${tun_addr:-$TSUBASA_DEFAULT_TUN_ADDR}
+                if valid_tun_addr "$tun_addr"; then break; fi
+                echo 'TUN 地址格式无效，例如 10.9.0.1/24 或 10.9.2.1/24,fd09::1/64。'
+            done
+            while true; do
+                ask "Tsubasa 版本 [默认: $TSUBASA_DEFAULT_VERSION]: " wanted_version
+                wanted_version=${wanted_version:-$TSUBASA_DEFAULT_VERSION}
+                if tsubasa_version_supported "$wanted_version"; then break; fi
+                echo '版本需为 310.34 或更新版本。'
+            done
+        fi
+    fi
+    if [ -n "${CLI_LISTEN_PORTS:-}" ]; then
+        if ! valid_tsubasa_ports "$PORT" "${CLI_LISTEN_PORTS##*-}"; then
+            printf '[错误] --listen-ports 必须为 %s-END（END 不超过 %s）或与主端口一致的 PORT-END。\n' "$PORT" "$((PORT+63))" >&2
+            return 2
+        fi
+        case "$CLI_LISTEN_PORTS" in
+            "$PORT"-*) end_port="${CLI_LISTEN_PORTS##*-}" ;;
+            *) printf '[错误] --listen-ports 的起点必须等于 --port %s。\n' "$PORT" >&2; return 2 ;;
+        esac
+    fi
+    [ -n "$end_port" ] || end_port="$PORT"
+    local PASS
+    PASS=$(get_pass) || return 1
+    tsubasa_install_node "$PORT" "$input_tag" "$end_port" "$transport" "$look" "$sni" "$tun_addr" "$wanted_version" "$PASS" || return 1
+
+    ask "是否自动放行 UDP 端口？(y/n) [默认: y]: " auto_fw
+    if [[ "${auto_fw:-y}" == y || "${auto_fw:-y}" == Y ]]; then
+        local p
+        for ((p=PORT; p<=end_port; p++)); do
+            open_fw_port "$p" udp || return 1
+        done
+    fi
+    print_tsubasa_detail "$input_tag"
+}
+
 get_uuid() {
     local val
     while true; do
@@ -3054,7 +3854,10 @@ get_unique_tag() {
     local base_tag=$1
     local counter=2
     local final_tag=$base_tag
-    while jq -e --arg tag "$final_tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; do
+    local tsubasa_tag=""
+    if tsubasa_state_present; then tsubasa_tag=$(tsubasa_state_tag 2>/dev/null || :) ; fi
+    while jq -e --arg tag "$final_tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1 ||
+          { [ -n "$tsubasa_tag" ] && [ "$final_tag" = "$tsubasa_tag" ]; }; do
         final_tag="${base_tag}-${counter}"
         ((counter++))
     done
@@ -3092,7 +3895,13 @@ read_all_tags() {
     local tmp
     tmp=$(mktemp "${TMPDIR:-/tmp}/onebox-tags.XXXXXX") || return 1
     SB_OWNED_TEMP_FILES+=("$tmp")
-    if ! jq -r '.inbounds[] | select(.tag != null and .tag != "dns-in") | .tag' "$CONFIG_FILE" > "$tmp"; then rm -f "$tmp"; return 1; fi
+    if ! {
+        jq -r '.inbounds[] | select(.tag != null and .tag != "dns-in") | .tag' "$CONFIG_FILE" || exit 1
+        if tsubasa_state_present; then
+            tsubasa_state_tag || exit 1
+            printf '\n'
+        fi
+    } > "$tmp"; then rm -f "$tmp"; return 1; fi
     mapfile -t TAGS < "$tmp"
     rm -f "$tmp"
 }
@@ -3162,6 +3971,13 @@ build_hy2_client_config() {
 build_share_url() {
     local TAG=$1
     local IP=$2
+    if tsubasa_is_tag "$TAG"; then
+        build_tsubasa_link "$TAG" "$IP" || {
+            printf '[错误] 生成 Tsubasa 链接失败。\n' >&2
+            return 1
+        }
+        return 0
+    fi
     load_secrets
 
     local -a M=()
@@ -3241,6 +4057,10 @@ build_share_url() {
 print_config_detail() {
     local TAG=$1
     local IP=""
+    if tsubasa_is_tag "$TAG"; then
+        print_tsubasa_detail "$TAG"
+        return $?
+    fi
     IP_LOOKUP_SKIPPED=0
     load_secrets
 
@@ -3357,7 +4177,8 @@ print_config_detail() {
 select_inbound() {
     if [ "$NON_INTERACTIVE" = 1 ]; then
         TAG="$CLI_TAG"
-        jq -e --arg tag "$TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null || return 1
+        jq -e --arg tag "$TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null ||
+            tsubasa_is_tag "$TAG" || return 1
         return 0
     fi
     local old_IFS=$IFS
@@ -3430,11 +4251,12 @@ menu_add_node() {
         echo -e " 4) AnyTLS"
         echo -e " 5) VLESS-Argo"
         echo -e " 6) Shadowsocks"
+        echo -e " 7) Tsubasa (Yamabiko)"
         echo -e " 0) 返回\n"
-        ask "请选择 [0-6]: " proto_idx
+        ask "请选择 [0-7]: " proto_idx
         case "$proto_idx" in
             0) return 0 ;;
-            [1-6]) menu_action add "$proto_idx"; pause ;;
+            [1-7]) menu_action add "$proto_idx"; pause ;;
             *) echo -e "${RED}[错误] 输入错误，请重新选择！${PLAIN}"; sleep 1 ;;
         esac
     done
@@ -3442,6 +4264,10 @@ menu_add_node() {
 
 add_config() {
         local proto_idx="${1:-$CLI_PROTOCOL_INDEX}"
+        if [ "$proto_idx" = 7 ]; then
+            add_tsubasa_config
+            return $?
+        fi
         load_secrets
         local DEF_PORT
         if [ -n "${CLI_PORT:-}" ] && [ "$NON_INTERACTIVE" = 1 ]; then DEF_PORT="$CLI_PORT"
@@ -3499,7 +4325,8 @@ add_config() {
             fi
         done
         local TAG
-        if [ "$NON_INTERACTIVE" = 1 ] && jq -e --arg tag "$input_tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null; then
+        if [ "$NON_INTERACTIVE" = 1 ] && { jq -e --arg tag "$input_tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null ||
+             tsubasa_is_tag "$input_tag"; }; then
             printf '[错误] 节点名称已存在：%s\n' "$input_tag" >&2; return 1
         fi
         TAG=$(get_unique_tag "$input_tag")
@@ -3718,6 +4545,11 @@ add_config() {
 }
 
 menu_node_snapshot() {
+    if tsubasa_is_tag "$1"; then
+        tsubasa_load_state || return 1
+        jq -ceS '.node + {type:"tsubasa"}' <<< "$TSUBASA_STATE"
+        return
+    fi
     jq -ceS --arg tag "$1" '[.inbounds[] | select(.tag == $tag)] | select(length == 1) | .[0]' "$CONFIG_FILE"
 }
 
@@ -3740,6 +4572,39 @@ menu_edit_node() {
             node=$(menu_node_snapshot "$TAG") || break
             info=$(jq -r '[.type, (.tls.reality.enabled == true), (.transport.type == "ws")] | @tsv' <<< "$node") || break
             IFS=$'\t' read -r TYPE IS_REALITY IS_ARGO <<< "$info"
+            if [ "$TYPE" = tsubasa ]; then
+                ui_clear
+                echo -e "\n当前选中: ${YELLOW}$TAG${PLAIN} (Tsubasa / Yamabiko)"
+                echo -e " 1) 更改连接密码"
+                echo -e " 2) 更改监听端口"
+                echo -e " 3) 更改节点名称"
+                echo -e " 4) 更改伪装模式 (QUIC / 关闭)"
+                echo -e " 5) 更改 QUIC 伪装域名"
+                echo -e " 6) 更改传输方式 (udp / auto)"
+                echo -e " 7) 更改 UDP 监听端口范围"
+                echo -e " 8) 更改 TUN 网关地址"
+                echo -e " 0) 返回\n"
+                action=''
+                while [ -z "$action" ]; do
+                    ask '请选择: ' mod_idx
+                    case "$mod_idx" in
+                        1) action=pass ;;
+                        2) action=port ;;
+                        3) action=tag ;;
+                        4) action=look ;;
+                        5) action=sni ;;
+                        6) action=transport ;;
+                        7) action=listen_ports ;;
+                        8) action=tun_addr ;;
+                        0) break ;;
+                        *) echo -e "${RED}[错误] 输入错误，请重新选择！${PLAIN}" ;;
+                    esac
+                done
+                [ -n "$action" ] || break
+                menu_action edit "$TAG" "$node" "$action"
+                pause
+                break
+            fi
             ui_clear
             echo -e "\n当前选中: ${YELLOW}$TAG${PLAIN}"
             if [ "$TYPE" == "vless" ]; then
@@ -3789,9 +4654,172 @@ menu_edit_node() {
     done
 }
 
+tsubasa_apply_state() {
+    local state="$1" new_password="${2:-}" current_password candidate
+    tsubasa_validate_state_json "$state" || return 1
+    load_secrets || return 1
+    current_password="${TSUBASA_PASSWORD:-}"
+    [ -n "$current_password" ] || { printf '[错误] 缺少现有 Tsubasa 密码，无法安全更新。\n' >&2; return 1; }
+    [ -n "$new_password" ] || new_password="$current_password"
+    [[ "$new_password" != *$'\n'* && "$new_password" != *$'\r'* && "$new_password" != *"'"* && "$new_password" =~ [^[:space:]] ]] || {
+        printf '[错误] Tsubasa 密码不能包含换行或单引号，且不能全为空白。\n' >&2
+        return 2
+    }
+    candidate=$(mktemp "$CONFIG_DIR/.tsubasa-config.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$candidate")
+    tsubasa_render_config "$candidate" "$state" "$new_password" || { rm -f "$candidate"; return 1; }
+    tsubasa_validate_config "$candidate" 127.0.0.1 || { rm -f "$candidate"; return 1; }
+    backup_config || { rm -f "$candidate"; return 1; }
+    CONFIG_TX_TSUBASA_CHANGED=1
+    if [ "$new_password" != "$current_password" ] && ! save_secret TSUBASA_PASSWORD "$new_password"; then
+        rm -f "$candidate"
+        restore_config_and_service || return 1
+        return 1
+    fi
+    if ! tsubasa_write_state "$state" || ! mv -f "$candidate" "$TSUBASA_CONFIG_FILE"; then
+        rm -f "$candidate"
+        restore_config_and_service || return 1
+        return 1
+    fi
+    if ! tsubasa_restart_service; then
+        printf '[错误] Tsubasa 更新后启动失败，正在恢复原配置。\n' >&2
+        restore_config_and_service || return 1
+        return 1
+    fi
+    commit_config || return 1
+    TSUBASA_PASSWORD="$new_password"
+}
+
+modify_tsubasa_config() {
+    local tag="$1" node="$2" action="$3"
+    local current_state port end_port transport look sni tun_addr version new_tag
+    local new_port new_end new_transport new_look new_sni new_tun new_password=""
+    local answer span p auto_fw current_snapshot
+    tsubasa_load_state || return 1
+    load_secrets || return 1
+    [ -n "${TSUBASA_PASSWORD:-}" ] || { printf '[错误] 缺少现有 Tsubasa 密码。\n' >&2; return 1; }
+    current_snapshot=$(jq -cS '.node + {type:"tsubasa"}' <<< "$TSUBASA_STATE") || return 1
+    node=$(jq -cS '.' <<< "$node") || return 1
+    [ "$current_snapshot" = "$node" ] || { printf '[错误] Tsubasa 节点已被其他操作修改。\n' >&2; return 1; }
+    current_state="$TSUBASA_STATE"
+    port=$(jq -r '.node.port' <<< "$current_state")
+    end_port=$(jq -r '.node.end_port' <<< "$current_state")
+    transport=$(jq -r '.node.transport' <<< "$current_state")
+    look=$(jq -r '.node.look' <<< "$current_state")
+    sni=$(jq -r '.node.sni // ""' <<< "$current_state")
+    tun_addr=$(jq -r '.node.tun_addr' <<< "$current_state")
+    version=$(jq -r '.node.version' <<< "$current_state")
+    new_tag="$tag" new_port="$port" new_end="$end_port" new_transport="$transport"
+    new_look="$look" new_sni="$sni" new_tun="$tun_addr"
+
+    case "$action" in
+        pass)
+            new_password=$(get_pass) || return 1
+            ;;
+        port)
+            while true; do
+                ask "请输入新的 UDP 监听端口 [默认随机]: " new_port
+                new_port=${new_port:-$(rand_port)}
+                [[ "$new_port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$new_port" -le 65535 ] || {
+                    echo '[错误] 端口必须为 1-65535。'
+                    continue
+                }
+                span=$((end_port - port))
+                new_end=$((new_port + span))
+                valid_tsubasa_ports "$new_port" "$new_end" || { echo '[错误] 端口范围无效。'; continue; }
+                if ! tsubasa_check_edited_port_range "$new_port" "$new_end" "$port" "$end_port" "$tag"; then continue; fi
+                break
+            done
+            ;;
+        tag)
+            while true; do
+                ask "请输入新的节点名称: " new_tag
+                if [[ "$new_tag" =~ ^[A-Za-z0-9_-]{1,128}$ ]] &&
+                   ! jq -e --arg tag "$new_tag" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
+                    break
+                fi
+                echo '[错误] 名称为空、格式错误或已存在。'
+            done
+            ;;
+        look)
+            while true; do
+                ask "伪装方式 quic|off [当前: $look]: " answer
+                answer=${answer:-$look}
+                case "$answer" in quic|off) new_look="$answer"; break ;; *) echo '请输入 quic 或 off。' ;; esac
+            done
+            if [ "$new_look" = quic ] && [ -z "$new_sni" ]; then new_sni="$TSUBASA_DEFAULT_SNI"; fi
+            [ "$new_look" = quic ] || new_sni=""
+            ;;
+        sni)
+            [ "$look" = quic ] || { printf '[错误] 当前伪装模式为 %s，不适用 QUIC 伪装域名。\n' "$look" >&2; return 1; }
+            while true; do
+                ask "QUIC 伪装域名 [当前: $sni]: " answer
+                answer=${answer:-$sni}
+                if valid_host "$answer"; then new_sni="$answer"; break; fi
+                echo '域名格式无效。'
+            done
+            ;;
+        transport)
+            while true; do
+                ask "传输方式 udp|auto [当前: $transport]: " answer
+                answer=${answer:-$transport}
+                case "$answer" in udp|auto) new_transport="$answer"; break ;; *) echo '请输入 udp 或 auto。' ;; esac
+            done
+            ;;
+        listen_ports)
+            ask "UDP 多端口范围 START-END，或 off 仅保留主端口 [当前: $port-$end_port]: " answer
+            [ -n "$answer" ] || return 0
+            if [ "$answer" = off ]; then
+                new_end="$port"
+            else
+                [[ "$answer" == "$port"-* ]] && valid_tsubasa_ports "$port" "${answer##*-}" || {
+                    printf '[错误] 范围必须以当前主端口 %s 开头，且最多 64 个端口。\n' "$port" >&2
+                    return 1
+                }
+                new_end="${answer##*-}"
+                tsubasa_check_edited_port_range "$port" "$new_end" "$port" "$end_port" "$tag" || return 1
+            fi
+            ;;
+        tun_addr)
+            while true; do
+                ask "TUN 网关地址 [当前: $tun_addr]: " answer
+                answer=${answer:-$tun_addr}
+                if valid_tun_addr "$answer"; then new_tun="$answer"; break; fi
+                echo 'TUN 地址格式无效。'
+            done
+            ;;
+        *) return 2 ;;
+    esac
+
+    local new_state
+    new_state=$(tsubasa_build_state "$new_tag" "$new_port" "$new_end" "$new_transport" "$new_look" "$new_sni" "$new_tun" "$version") || return 1
+    tsubasa_apply_state "$new_state" "$new_password" || return 1
+
+    if [ "$new_port" != "$port" ] || [ "$new_end" != "$end_port" ]; then
+        for ((p=port; p<=end_port; p++)); do
+            if close_fw_port "$p" udp; then
+                remove_fw_record "$p" udp || return 1
+            else
+                printf '[提示] 旧端口 %s/udp 规则未完全清理，记录已保留。\n' "$p" >&2
+            fi
+        done
+        ask "是否自动放行新的 UDP 端口？(y/n) [默认: y]: " auto_fw
+        if [[ "${auto_fw:-y}" = y || "${auto_fw:-y}" = Y ]]; then
+            for ((p=new_port; p<=new_end; p++)); do
+                open_fw_port "$p" udp || return 1
+            done
+        fi
+    fi
+    printf '[完成] Tsubasa 节点 %s 已更新。\n' "$new_tag"
+}
+
 modify_config() {
             local TAG="$1" node="$2" action="$3" TYPE OLD_PORT
             TYPE=$(jq -er '.type' <<< "$node") || return 1
+            if [ "$TYPE" = tsubasa ]; then
+                modify_tsubasa_config "$TAG" "$node" "$action"
+                return $?
+            fi
             OLD_PORT=$(jq -er '.listen_port' <<< "$node") || return 1
             load_secrets || return 1
             if [ "$action" = hopping ]; then
@@ -4044,8 +5072,41 @@ menu_delete_node() {
     done
 }
 
+del_tsubasa_config() {
+    local tag="$1" port end_port p
+    tsubasa_load_state || return 1
+    [ "$(jq -r '.node.tag' <<< "$TSUBASA_STATE")" = "$tag" ] || return 1
+    port=$(jq -r '.node.port' <<< "$TSUBASA_STATE")
+    end_port=$(jq -r '.node.end_port' <<< "$TSUBASA_STATE")
+    backup_config || return 1
+    CONFIG_TX_TSUBASA_CHANGED=1
+    if ! tsubasa_remove_service; then
+        printf '[错误] Tsubasa 服务清理失败，正在恢复。\n' >&2
+        restore_config_and_service || return 1
+        return 1
+    fi
+    if ! rm -f -- "$TSUBASA_STATE_FILE" "$TSUBASA_CONFIG_FILE" || ! remove_secret TSUBASA_PASSWORD; then
+        restore_config_and_service || return 1
+        return 1
+    fi
+    commit_config || return 1
+    for ((p=port; p<=end_port; p++)); do
+        if close_fw_port "$p" udp; then
+            remove_fw_record "$p" udp || return 1
+        else
+            printf '[提示] 端口 %s/udp 防火墙规则未完全清理，记录已保留。\n' "$p" >&2
+            if [ "$NON_INTERACTIVE" = 1 ]; then return 1; fi
+        fi
+    done
+    printf '[完成] Tsubasa 节点 %s 已删除。\n' "$tag"
+}
+
 del_config() {
         local TAG="${1:-$CLI_TAG}"
+        if tsubasa_is_tag "$TAG"; then
+            del_tsubasa_config "$TAG"
+            return $?
+        fi
         local TYPE
         TYPE=$(jq -er --arg tag "$TAG" '.inbounds[] | select(.tag==$tag) | .type' "$CONFIG_FILE") || return 1
         local PORT
@@ -4132,7 +5193,9 @@ view_single_config() {
 }
 
 nodes_need_public_ip() {
-    jq -e --arg tag "${1:-}" 'any(.inbounds[];
+    local tag="${1:-}"
+    if tsubasa_state_present && { [ -z "$tag" ] || tsubasa_is_tag "$tag"; }; then return 0; fi
+    jq -e --arg tag "$tag" 'any(.inbounds[];
       .tag != null and .tag != "dns-in" and
       ($tag == "" or .tag == $tag) and .transport.type != "ws" and
       ((.tls.certificate_path // "") | endswith("/real.cer") | not))' "$CONFIG_FILE" >/dev/null
@@ -4212,26 +5275,20 @@ run_manage() {
 menu_service_control() {
     case "$1" in
         stop)
-            stop_sing_box_if_present || return 1
+            stop_all_services || return 1
             echo -e "${GREEN}[完成] 已停止${PLAIN}"
             return 0 ;;
         start)
-            if service_is_active; then
-                echo -e "${GREEN}[完成] 服务已运行，无需重复启动。${PLAIN}"
-                return 0
-            fi ;;
+            start_all_services || return 1
+            echo -e "${GREEN}[完成] 已启动${PLAIN}"
+            return 0 ;;
         restart) ;;
         *) return 2 ;;
     esac
-    require_config || return 1
-    jq -e '.inbounds | length > 0' "$CONFIG_FILE" >/dev/null || {
-        echo -e "${RED}[错误] 未添加节点配置！${PLAIN}" >&2
-        return 1
-    }
-    if restart_service; then
+    if restart_all_services; then
         echo -e "${GREEN}[完成] 已启动${PLAIN}"
     else
-        echo -e "${RED}[错误] 内核启动失败，请检查配置。${PLAIN}" >&2
+        echo -e "${RED}[错误] 节点服务启动失败，请检查配置。${PLAIN}" >&2
         return 1
     fi
 }
@@ -4549,7 +5606,7 @@ other_manage() {
 
 stop_managed_service() {
     local svc="$1" state
-    [[ "$svc" == onebox || "$svc" =~ ^cloudflared-[A-Za-z0-9_-]+$ ]] || return 1
+    [[ "$svc" == onebox || "$svc" == "$TSUBASA_SERVICE" || "$svc" =~ ^cloudflared-[A-Za-z0-9_-]+$ ]] || return 1
     if [ "$SERVICE_MANAGER" = openrc ]; then
         if [ ! -e "/etc/init.d/$svc" ]; then
             [ ! -e "/etc/runlevels/default/$svc" ] && [ ! -L "/etc/runlevels/default/$svc" ]
@@ -4762,7 +5819,7 @@ cleanup_acme_cron() {
 
 confirm_uninstall() {
     local un
-    ask "确认卸载脚本、sing-box和所有节点配置吗？(y/n): " un
+    ask "确认卸载脚本、sing-box、Tsubasa 和所有节点配置吗？(y/n): " un
     [[ "$un" == "y" || "$un" == "Y" ]] || return 2
 }
 
@@ -4770,8 +5827,12 @@ uninstall_all() {
         [ "${1:-}" = confirmed ] || confirm_uninstall || return $?
         ensure_deps jq sha256sum || return 1
         load_secrets || return 1
-        local svc
+        local svc tsubasa_unit
         local -a services=(onebox) registered=()
+        tsubasa_unit=$(tsubasa_service_unit_path 2>/dev/null || :)
+        if tsubasa_state_present || { [ -n "$tsubasa_unit" ] && { [ -e "$tsubasa_unit" ] || [ -L "$tsubasa_unit" ]; }; }; then
+            services+=("$TSUBASA_SERVICE")
+        fi
         IFS=',' read -r -a registered <<< "${ARGO_SERVICES:-}"
         for svc in "${registered[@]}"; do
             [ -n "$svc" ] || continue
@@ -4808,6 +5869,7 @@ uninstall_all() {
         if [ "$SERVICE_MANAGER" != openrc ]; then systemctl daemon-reload || return 1; fi
         if [ "$SERVICE_MANAGER" = openrc ]; then
             rm -f /var/run/onebox.pid || return 1
+            rm -f -- "/var/run/$TSUBASA_SERVICE.pid" || return 1
             for svc in "${registered[@]}"; do
                 [ -z "$svc" ] || rm -f -- "/var/run/$svc.pid" || return 1
             done
@@ -4831,7 +5893,7 @@ uninstall_all() {
         else printf '[提示] 按要求保留 BBR 及其恢复记录：%s\n' "$BBR_STATE_DIR"; fi
         # Keep the lock inode shared by concurrent callers through uninstall.
 
-        echo -e "${GREEN}[完成] 已卸载 sing-box、管理脚本和节点配置。${PLAIN}"
+        echo -e "${GREEN}[完成] 已卸载 sing-box、Tsubasa、管理脚本和节点配置。${PLAIN}"
 }
 
 menu() {
@@ -4853,6 +5915,13 @@ menu() {
         printf '%s\n' '仅供学习与技术研究，请遵守适用法律法规，在获得授权的环境中使用。'
         printf 'OneBox %s | Linux %s | 包管理: %s | 服务管理: %s\n' "$ONEBOX_SCRIPT_VERSION" "$ARCH" "$PACKAGE_MANAGER" "$SERVICE_MANAGER"
         echo -e "sing-box ${VER_SHOW}: ${ST_COLOR}${SB_STATUS}${PLAIN}\n"
+        if tsubasa_state_present; then
+            TS_STATUS=$(managed_service_state "$TSUBASA_SERVICE")
+            [ "$TS_STATUS" = active ] && TS_COLOR=$GREEN || TS_COLOR=$RED
+            TS_VER=$(tsubasa_bin_version 2>/dev/null || printf '未安装')
+            printf 'Tsubasa %s: %b%s%b\n' "$TS_VER" "$TS_COLOR" "$TS_STATUS" "$PLAIN"
+        fi
+        echo ""
         echo -e " 1) 添加节点"
         echo -e " 2) 更改节点"
         echo -e " 3) 删除节点"
@@ -4900,6 +5969,7 @@ commit_config() {
         CONFIG_TX_DIR=""
     fi
     CONFIG_TX_ARGO_PENDING=""
+    CONFIG_TX_TSUBASA_CHANGED=0
 }
 
 rename_argo_registration() {
@@ -5240,6 +6310,105 @@ restore_hopping_files() {
     return 0
 }
 
+backup_tsubasa_files() {
+    local d="$1" file role active=0 enabled=0 unit state
+    unit=$(tsubasa_service_unit_path) || return 1
+    for role in state config unit; do
+        case "$role" in
+            state) file="$TSUBASA_STATE_FILE" ;;
+            config) file="$TSUBASA_CONFIG_FILE" ;;
+            unit) file="$unit" ;;
+        esac
+        [ ! -L "$file" ] || return 1
+        if [ -e "$file" ]; then
+            [ -f "$file" ] && cp -p "$file" "$d/tsubasa.$role" || return 1
+        else
+            : > "$d/tsubasa.$role.absent" || return 1
+        fi
+    done
+    if [ "$SERVICE_MANAGER" = openrc ]; then
+        [ ! -e "/etc/runlevels/default/$TSUBASA_SERVICE" ] && [ ! -L "/etc/runlevels/default/$TSUBASA_SERVICE" ] || enabled=1
+        rc-service "$TSUBASA_SERVICE" status >/dev/null 2>&1 && active=1
+    else
+        state=$(systemctl show "$TSUBASA_SERVICE" -p LoadState --value 2>/dev/null) || state=not-found
+        case "$state" in
+            not-found) ;;
+            loaded)
+                systemctl is-active --quiet "$TSUBASA_SERVICE" && active=1
+                systemctl is-enabled --quiet "$TSUBASA_SERVICE" 2>/dev/null && enabled=1 ;;
+            *) return 1 ;;
+        esac
+    fi
+    printf '%s\n' "$active" > "$d/tsubasa.active" &&
+    printf '%s\n' "$enabled" > "$d/tsubasa.enabled"
+}
+
+restore_tsubasa_file() {
+    local role="$1" source="$2" target="$3" tmp
+    if [ -f "$source.absent" ]; then
+        if [ -e "$target" ] || [ -L "$target" ]; then rm -f -- "$target" || return 1; fi
+        return 0
+    fi
+    [ -f "$source" ] || return 1
+    tmp=$(mktemp "${target}.restore.XXXXXX") || return 1
+    SB_OWNED_TEMP_FILES+=("$tmp")
+    if cp -p "$source" "$tmp" && mv -f "$tmp" "$target"; then return 0; fi
+    rm -f "$tmp"
+    return 1
+}
+
+restore_tsubasa_files() {
+    local d="$1" TSUBASA_STATE_SAVED='' active enabled unit rc
+    local state_was_absent=0
+    [ -f "$d/tsubasa.active" ] && [ -f "$d/tsubasa.enabled" ] || return 1
+    IFS= read -r active < "$d/tsubasa.active" || return 1
+    IFS= read -r enabled < "$d/tsubasa.enabled" || return 1
+    case "$active:$enabled" in 0:0|0:1|1:0|1:1) ;; *) return 1 ;; esac
+    [ -f "$d/tsubasa.state.absent" ] && state_was_absent=1
+    if [ "$state_was_absent" = 1 ] && [ "$active:$enabled" != 0:0 ]; then return 1; fi
+    unit=$(tsubasa_service_unit_path) || return 1
+    tsubasa_stop_runtime || return 1
+    restore_tsubasa_file state "$d/tsubasa.state" "$TSUBASA_STATE_FILE" || return 1
+    restore_tsubasa_file config "$d/tsubasa.config" "$TSUBASA_CONFIG_FILE" || return 1
+    restore_tsubasa_file unit "$d/tsubasa.unit" "$unit" || return 1
+    [ "$SERVICE_MANAGER" = openrc ] || systemctl daemon-reload || return 1
+    load_secrets || return 1
+    if [ -f "$unit" ] || [ -L "$unit" ]; then
+        if [ "$enabled" = 1 ]; then
+            if [ "$SERVICE_MANAGER" = openrc ]; then
+                rc-update add "$TSUBASA_SERVICE" default >/dev/null 2>&1 || return 1
+            else
+                systemctl enable "$TSUBASA_SERVICE" >/dev/null 2>&1 || return 1
+            fi
+        else
+            if [ "$SERVICE_MANAGER" = openrc ]; then
+                if [ -e "/etc/runlevels/default/$TSUBASA_SERVICE" ] || [ -L "/etc/runlevels/default/$TSUBASA_SERVICE" ]; then
+                    rc-update del "$TSUBASA_SERVICE" default || return 1
+                fi
+            else
+                systemctl disable "$TSUBASA_SERVICE" >/dev/null 2>&1 || {
+                    rc=$(systemctl show "$TSUBASA_SERVICE" -p LoadState --value 2>/dev/null) || rc=""
+                    [ "$rc" = not-found ] && return 0
+                    rc=$(systemctl show "$TSUBASA_SERVICE" -p UnitFileState --value 2>/dev/null) || rc=""
+                    [ "$rc" = disabled ] || return 1
+                }
+            fi
+        fi
+    elif [ "$enabled" = 1 ]; then
+        return 1
+    fi
+    if [ "$active" = 1 ]; then
+        tsubasa_load_state || return 1
+        tsubasa_validate_config "$TSUBASA_CONFIG_FILE" 127.0.0.1 || return 1
+        if [ "$SERVICE_MANAGER" = openrc ]; then
+            rc-service "$TSUBASA_SERVICE" start || return 1
+        else
+            systemctl start "$TSUBASA_SERVICE" || return 1
+        fi
+        tsubasa_wait_ready "$TSUBASA_STATE"
+    fi
+}
+
 backup_config() {
     if [ -n "${CONFIG_TX_DIR:-}" ]; then
         printf '%s\n' '上一次配置事务尚未结束，拒绝覆盖备份。' >&2
@@ -5259,6 +6428,7 @@ backup_config() {
         touch "$d/hopping.absent" || { rm -rf "$d"; return 1; }
     fi
     backup_hopping_files "$d" || { rm -rf "$d"; return 1; }
+    backup_tsubasa_files "$d" || { rm -rf "$d"; return 1; }
     if [ -d "$KNS_STATE_DIR" ]; then
         if ! mkdir -p "$d/kns" || ! cp -a "$KNS_STATE_DIR/." "$d/kns/"; then rm -rf "$d"; return 1; fi
     else
@@ -5266,6 +6436,7 @@ backup_config() {
     fi
     if ! cp -p "$CONFIG_FILE" "${CONFIG_FILE}.bak"; then rm -rf "$d"; return 1; fi
     if ! snapshot_service_state "$d"; then rm -rf "$d"; return 1; fi
+    CONFIG_TX_TSUBASA_CHANGED=0
     CONFIG_TX_DIR="$d"
 }
 restore_config_and_service() {
@@ -5273,7 +6444,7 @@ restore_config_and_service() {
         echo '事务已阻塞，跳过自动恢复，保留配置、密钥和备份供人工处理。' >&2
         return 1
     fi
-    local d="${CONFIG_TX_DIR:-}" active enabled hopping_recovery_failed=0
+    local d="${CONFIG_TX_DIR:-}" active enabled hopping_recovery_failed=0 tsubasa_recovery_failed=0
     if [ -z "$d" ] || [ ! -f "$d/config.json" ]; then
         printf '%s\n' '缺少完整事务备份，拒绝不完整恢复。' >&2
         return 1
@@ -5340,6 +6511,9 @@ restore_config_and_service() {
     clear_hopping_if_present || hopping_recovery_failed=1
     restore_hopping_files "$d" || hopping_recovery_failed=1
     load_secrets || return 1
+    if [ "${CONFIG_TX_TSUBASA_CHANGED:-0}" = 1 ]; then
+        restore_tsubasa_files "$d" || tsubasa_recovery_failed=1
+    fi
     if ! restore_service_state "$d"; then
         printf '配置与 secrets 已恢复，但服务恢复失败；备份保留在 %s\n' "$d" >&2
         return 1
@@ -5350,6 +6524,10 @@ restore_config_and_service() {
     fi
     if [ "$hopping_recovery_failed" = 1 ]; then
         printf '服务已尝试恢复，端口跳跃文件或规则仍需核查；备份保留在 %s\n' "$d" >&2
+        return 1
+    fi
+    if [ "$tsubasa_recovery_failed" = 1 ]; then
+        printf '服务已尝试恢复，Tsubasa 文件或服务仍需核查；备份保留在 %s\n' "$d" >&2
         return 1
     fi
     commit_config
@@ -5498,12 +6676,22 @@ onebox -n 使用上述默认安装。
   bbr              启用 BBR+FQ；内核或外部配置不允许时返回失败
   uninstall        卸载，需要 --yes；默认恢复本脚本管理的 BBR
 add 选项:
-  --protocol reality|hysteria2|tuic|anytls|argo|shadowsocks
+  --protocol reality|hysteria2|tuic|anytls|argo|shadowsocks|tsubasa
   --tag NAME --port 1..65535 --uuid UUID --password VALUE
   --password-file PATH（或环境变量 SB_PASSWORD）
   --sni DOMAIN                 指定 Reality 伪装域名或自签证书 SNI
                                Reality 无交互省略时自动优选，失败使用第一个预设
                                自签证书未指定时默认 www.python.org
+                               Tsubasa QUIC 默认 www.cloudflare.com
+Tsubasa / Yamabiko（add --protocol tsubasa，服务端需 Linux TUN）:
+  默认                          UDP 15300、多客户端、TCP streams、FEC、网关、QUIC 伪装
+  --sni DOMAIN                 QUIC 握手伪装域名，默认 www.cloudflare.com
+  --look quic|off              默认 quic；off 改用密钥混淆
+  --transport udp|auto         默认 udp；auto 同时监听 UDP 与 fake-TCP 回退
+  --listen-ports START-END     原生多端口寻路，必须以 --port 为起点，最多 64 个端口
+  --tun-addr CIDR              默认 10.9.0.1/24；可写 10.9.2.1/24,fd09::1/64
+  --tsubasa-version VERSION    默认/最低 310.34，也可用 latest
+                               客户端使用 yamabiko；LXC 需 /dev/net/tun 与网络管理权限
 Reality SNI 自动检测选项（仅 add --protocol reality）:
   --sni-region all|global|us|eu|jp|hk|sg|tw|cn|au|kr（省略时自动识别出口 IP 地区）
   --sni-category all|cdn,cloud,edu
@@ -5558,6 +6746,7 @@ parse_cli() {
     CLI_FIREWALL=y CLI_EDGE="" CLI_STRATEGY="" CLI_DNS_SERVER="" CLI_RESTORE_BBR=1
     CLI_LINES=80 CLI_LOG_SOURCE=service
     CLI_HOP_PORTS="" CLI_HOP_INTERVAL=30 CLI_LINK_FORMAT=uri
+    CLI_LOOK="" CLI_TUN_ADDR="" CLI_LISTEN_PORTS="" CLI_TRANSPORT="" CLI_TSUBASA_VERSION=""
     local option value
     local -a used_options=()
     while [ "$#" -gt 0 ]; do
@@ -5568,7 +6757,7 @@ parse_cli() {
             -y|--yes) ASSUME_YES=1 ;;
             --http01-ready) CLI_HTTP01_READY=1; used_options+=("$option") ;;
             --keep-bbr) CLI_RESTORE_BBR=0; used_options+=("$option") ;;
-            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--dns-server|--firewall|--lines|--source|--hop-ports|--hop-interval|--format)
+            --protocol|--tag|--port|--uuid|--password|--password-file|--tunnel-token-file|--cf-token-file|--cert|--method|--sni|--sni-region|--sni-category|--sni-hosts|--sni-jobs|--sni-samples|--sni-timeout|--domain|--version|--validation|--address|--edge|--strategy|--dns-server|--firewall|--lines|--source|--hop-ports|--hop-interval|--format|--look|--tun-addr|--listen-ports|--transport|--tsubasa-version)
                 [ "$#" -gt 0 ] && [[ "$1" != --* ]] || die "选项 $option 缺少值。" 2
                 value="$1"; shift
                 [ -n "$value" ] || die "选项 $option 不能为空。" 2
@@ -5603,6 +6792,11 @@ parse_cli() {
                     --hop-ports) CLI_HOP_PORTS="$value" ;;
                     --hop-interval) CLI_HOP_INTERVAL="$value" ;;
                     --format) CLI_LINK_FORMAT="$value" ;;
+                    --look) CLI_LOOK="$value" ;;
+                    --tun-addr) CLI_TUN_ADDR="$value" ;;
+                    --listen-ports) CLI_LISTEN_PORTS="$value" ;;
+                    --transport) CLI_TRANSPORT="$value" ;;
+                    --tsubasa-version) CLI_TSUBASA_VERSION="${value#v}" ;;
                     --firewall) case "$value" in auto) CLI_FIREWALL=y ;; skip) CLI_FIREWALL=n ;; *) die '--firewall 只能是 auto 或 skip。' 2 ;; esac ;;
                 esac ;;
             -*) die "未知选项：$option" 2 ;;
@@ -5615,7 +6809,10 @@ parse_cli() {
         else
             CLI_COMMAND=add
             CLI_PROTOCOL="${CLI_PROTOCOL:-reality}"
-            CLI_PORT="${CLI_PORT:-443}"
+            case "$CLI_PROTOCOL" in
+                tsubasa|yamabiko|tsubasa-yamabiko) ;;
+                *) CLI_PORT="${CLI_PORT:-443}" ;;
+            esac
         fi
     fi
     if [ "$CLI_COMMAND" = menu ]; then
@@ -5631,7 +6828,7 @@ parse_cli() {
     # Reject irrelevant options rather than silently ignoring a typo in automation.
     for option in "${used_options[@]}"; do
         case "$CLI_COMMAND:$option" in
-            add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|outbound:--dns-server|uninstall:--keep-bbr) ;;
+            add:--protocol|add:--tag|add:--port|add:--uuid|add:--password|add:--password-file|add:--tunnel-token-file|add:--cf-token-file|add:--cert|add:--method|add:--sni|add:--domain|add:--version|add:--validation|add:--address|add:--edge|add:--http01-ready|add:--firewall|add:--look|add:--tun-addr|add:--listen-ports|add:--transport|add:--tsubasa-version|install:--version|update:--version|delete:--tag|list:--tag|links:--tag|links:--address|cert:--cert|cert:--sni|cert:--domain|cert:--validation|cert:--cf-token-file|cert:--http01-ready|outbound:--strategy|outbound:--dns-server|uninstall:--keep-bbr) ;;
             logs:--lines|logs:--source|logs:--tag) ;;
             add:--hop-ports|add:--hop-interval|hopping:--tag|hopping:--hop-ports|hopping:--hop-interval|links:--format) ;;
             add:--sni-region|add:--sni-category|add:--sni-hosts|add:--sni-jobs|add:--sni-samples|add:--sni-timeout) ;;
@@ -5661,6 +6858,10 @@ parse_cli() {
     [[ "$CLI_PASSWORD" != *$'\n'* && "$CLI_PASSWORD" != *$'\r'* ]] || die '密码不能包含换行。' 2
     [ -z "$CLI_PASSWORD" ] || [[ "$CLI_PASSWORD" =~ [^[:space:]] ]] || die '密码不能全为空白。' 2
     [ "$CLI_VERSION" = latest ] || [[ "$CLI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || die '版本格式应为 x.y.z 或 latest。' 2
+    case "$CLI_LOOK" in ''|quic|off) ;; *) die '--look 只能为 quic 或 off。' 2 ;; esac
+    case "$CLI_TRANSPORT" in ''|udp|auto) ;; *) die '--transport 只能为 udp 或 auto。' 2 ;; esac
+    [ -z "$CLI_TUN_ADDR" ] || valid_tun_addr "$CLI_TUN_ADDR" || die '--tun-addr 格式无效，例如 10.9.0.1/24 或 10.9.1.1/24,fd09::1/64。' 2
+    [ -z "$CLI_TSUBASA_VERSION" ] || [ "$CLI_TSUBASA_VERSION" = latest ] || tsubasa_version_supported "$CLI_TSUBASA_VERSION" || die '--tsubasa-version 需为 310.34 或更新版本（或 latest）。' 2
     case "$CLI_CERT" in self|real) ;; *) die '--cert 只能为 self 或 real。' 2 ;; esac
     case "$CLI_VALIDATION" in dns|http) ;; *) die '--validation 只能为 dns 或 http。' 2 ;; esac
     case "$CLI_METHOD" in aes-128-gcm|aes-256-gcm|chacha20-ietf-poly1305|2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305) ;; *) die '不支持的 Shadowsocks 加密方式。' 2 ;; esac
@@ -5695,12 +6896,28 @@ parse_cli() {
                 [ -n "$CLI_DOMAIN" ] || die 'Argo 需要 --domain。' 2
                 valid_tunnel_token_format "$CLI_TUNNEL_TOKEN" || die 'Argo 需要完整 Tunnel Token（--tunnel-token-file 或 SB_TUNNEL_TOKEN）；不能使用隧道 ID、API Token 或 VLESS UUID。' 2 ;;
             shadowsocks|ss) CLI_PROTOCOL_INDEX=6 ;;
-            *) die 'add 需要 --protocol reality|hysteria2|tuic|anytls|argo|shadowsocks。' 2 ;;
+            tsubasa|yamabiko|tsubasa-yamabiko) CLI_PROTOCOL_INDEX=7 ;;
+            *) die 'add 需要 --protocol reality|hysteria2|tuic|anytls|argo|shadowsocks|tsubasa。' 2 ;;
         esac
         for option in "${used_options[@]}"; do
             case "$option" in --sni-*) [ "$CLI_PROTOCOL_INDEX" = 1 ] || die "$option 仅适用于 Reality。" 2 ;; esac
             case "$option" in --hop-*) [ "$CLI_PROTOCOL_INDEX" = 2 ] || die "$option 仅适用于 Hysteria2。" 2 ;; esac
+            case "$option" in --look|--tun-addr|--listen-ports|--transport|--tsubasa-version)
+                [ "$CLI_PROTOCOL_INDEX" = 7 ] || die "$option 仅适用于 Tsubasa。" 2 ;; esac
         done
+        if [ "$CLI_PROTOCOL_INDEX" = 7 ]; then
+            local tsubasa_end
+            if [ -n "$CLI_LISTEN_PORTS" ]; then
+                case "$CLI_LISTEN_PORTS" in
+                    "$CLI_PORT"-*) tsubasa_end="${CLI_LISTEN_PORTS##*-}" ;;
+                    *) die '--listen-ports 必须以 --port 指定值为起点，如 --port 15300 --listen-ports 15300-15307。' 2 ;;
+                esac
+                valid_tsubasa_ports "$CLI_PORT" "$tsubasa_end" || die '--listen-ports 最多包含 64 个连续端口。' 2
+            fi
+            if [ -n "$CLI_PASSWORD" ] && [[ "$CLI_PASSWORD" == *"'"* ]]; then
+                die 'Tsubasa 密码不能包含单引号。' 2
+            fi
+        fi
         if [ "$CLI_PROTOCOL_INDEX" = 1 ] && [ -n "$CLI_SNI" ]; then
             reality_sni_allowed_host "$CLI_SNI" || die 'Reality SNI 已排除 Apple 旗下域名，请使用其他域名。' 2
         fi
@@ -5879,7 +7096,7 @@ cli_outbound() {
 
 managed_service_state() {
     local svc="$1" state rc=0
-    [[ "$svc" == onebox || "$svc" =~ ^cloudflared-[A-Za-z0-9_-]+$ ]] || return 1
+    [[ "$svc" == onebox || "$svc" == "$TSUBASA_SERVICE" || "$svc" =~ ^cloudflared-[A-Za-z0-9_-]+$ ]] || return 1
     if [ "$SERVICE_MANAGER" = openrc ]; then
         if [ ! -e "/etc/init.d/$svc" ] && [ ! -L "/etc/init.d/$svc" ]; then
             printf 'not-installed\n'; return 0
@@ -5900,7 +7117,7 @@ managed_service_state() {
 }
 
 cli_status() {
-    local state rc=0
+    local state rc=0 count="" tstate tver has_tsubasa=0
     printf 'system: Linux %s; package-manager: %s; init: %s\n' "$ARCH" "$PACKAGE_MANAGER" "$SERVICE_MANAGER"
     if kernel_ok; then
         /usr/local/lib/onebox/sing-box version | head -n 1
@@ -5911,9 +7128,25 @@ cli_status() {
     fi
     if [ -r "$CONFIG_FILE" ]; then printf 'config: present\n'
     else printf 'config: missing-or-unreadable\n'; rc=1; fi
+    if command -v jq >/dev/null 2>&1 && [ -r "$CONFIG_FILE" ]; then
+        count=$(jq -r 'if (.inbounds | type) == "array" then (.inbounds | length) else -1 end' "$CONFIG_FILE" 2>/dev/null) || count=-1
+    fi
+    tsubasa_state_present && has_tsubasa=1
     state=$(managed_service_state onebox)
-    printf 'service: %s\n' "$state"
-    [ "$state" = active ] || rc=1
+    if [ "$count" = 0 ] && [ "$has_tsubasa" = 1 ]; then
+        printf 'service (sing-box): %s（无 sing-box 节点）\n' "$state"
+    else
+        printf 'service (sing-box): %s\n' "$state"
+        [ "$state" = active ] || rc=1
+    fi
+    if [ "$has_tsubasa" = 1 ]; then
+        tver=$(tsubasa_bin_version 2>/dev/null || printf '不可用')
+        tstate=$(managed_service_state "$TSUBASA_SERVICE" 2>/dev/null) || tstate=unknown
+        printf 'tsubasa-tun: %s\n' "$tver"
+        printf 'service (tsubasa): %s\n' "$tstate"
+        [ "$tver" != 不可用 ] || rc=1
+        [ "$tstate" = active ] || rc=1
+    fi
     return "$rc"
 }
 
@@ -5972,6 +7205,30 @@ cli_doctor() {
             fi
         done
     fi
+    if tsubasa_state_present; then
+        if tsubasa_load_state; then
+            printf '[正常] Tsubasa 状态文件，节点: %s\n' "$(jq -r '.node.tag' <<< "$TSUBASA_STATE")"
+            if [ -f "$TSUBASA_CONFIG_FILE" ] && [ ! -L "$TSUBASA_CONFIG_FILE" ] && tsubasa_validate_config "$TSUBASA_CONFIG_FILE" 127.0.0.1; then
+                printf '[正常] Tsubasa 配置可由 tsubasa-tun 解析。\n'
+            else
+                printf '[异常] Tsubasa 配置缺失或无法解析。\n'; rc=1
+            fi
+            if [ -c /dev/net/tun ] && [ -r /dev/net/tun ] && [ -w /dev/net/tun ]; then
+                printf '[正常] /dev/net/tun 可用。\n'
+            else
+                printf '[异常] /dev/net/tun 不可用；LXC/容器需允许 TUN 设备与网络管理能力。\n'; rc=1
+            fi
+            state=$(managed_service_state "$TSUBASA_SERVICE" 2>/dev/null) || state=unknown
+            if [ "$state" = active ] && command -v ip >/dev/null 2>&1 && command -v ss >/dev/null 2>&1 &&
+               tsubasa_wait_ready "$TSUBASA_STATE"; then
+                printf '[正常] tsubasa-tun 正在监听配置端口并已创建 tsub0。\n'
+            else
+                printf '[异常] Tsubasa 服务未就绪（当前状态: %s）；请检查 TUN/CAP_NET_ADMIN/转发与 NAT 权限。\n' "$state"; rc=1
+            fi
+        else
+            printf '[异常] Tsubasa 状态文件不可读取。\n'; rc=1
+        fi
+    fi
     [ "$rc" = 0 ] || printf '[提示] 服务异常可执行 onebox logs；安装排障可执行 onebox logs --source install。\n'
     return "$rc"
 }
@@ -5989,12 +7246,16 @@ cli_logs() {
         return $?
     fi
     if [ -n "$CLI_TAG" ]; then
-        load_secrets || return 1
-        svc="cloudflared-$CLI_TAG"
-        case ",${ARGO_SERVICES:-}," in
-            *",$svc,"*) ;;
-            *) printf '[错误] 未登记此隧道服务: %s\n' "$CLI_TAG" >&2; return 1 ;;
-        esac
+        if tsubasa_is_tag "$CLI_TAG"; then
+            svc="$TSUBASA_SERVICE"
+        else
+            load_secrets || return 1
+            svc="cloudflared-$CLI_TAG"
+            case ",${ARGO_SERVICES:-}," in
+                *",$svc,"*) ;;
+                *) printf '[错误] 未登记此隧道服务或 Tsubasa 节点: %s\n' "$CLI_TAG" >&2; return 1 ;;
+            esac
+        fi
     fi
     if [ "$SERVICE_MANAGER" = openrc ]; then
         printf '[提示] 当前 OpenRC 服务未配置运行日志落盘；可查看 onebox doctor 或 onebox logs --source install。\n' >&2
@@ -7187,34 +8448,67 @@ cli_dispatch() {
             require_config || return 1
             case "$CLI_COMMAND" in
                 list)
+                    local matched=0 ts_port="" ts_end="" ts_tag=""
                     if [ -n "$CLI_TAG" ]; then
-                        jq -e --arg tag "$CLI_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null || return 1
+                        if jq -e --arg tag "$CLI_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null; then matched=1; fi
+                        if tsubasa_is_tag "$CLI_TAG"; then matched=1; fi
+                        [ "$matched" = 1 ] || return 1
                     fi
-                    jq -r --arg tag "$CLI_TAG" '.inbounds[] | select($tag == "" or .tag == $tag) | [.tag,.type,(.listen_port|tostring)] | @tsv' "$CONFIG_FILE" ;;
+                    jq -r --arg tag "$CLI_TAG" '.inbounds[] | select($tag == "" or .tag == $tag) | [.tag,.type,(.listen_port|tostring)] | @tsv' "$CONFIG_FILE"
+                    if tsubasa_state_present; then
+                        tsubasa_load_state || return 1
+                        if [ -z "$CLI_TAG" ] || tsubasa_is_tag "$CLI_TAG"; then
+                            ts_port=$(jq -r '.node.port' <<< "$TSUBASA_STATE") || return 1
+                            ts_end=$(jq -r '.node.end_port' <<< "$TSUBASA_STATE") || return 1
+                            ts_tag=$(jq -r '.node.tag' <<< "$TSUBASA_STATE") || return 1
+                            [ "$ts_port" = "$ts_end" ] || ts_port="$ts_port-$ts_end"
+                            printf '%s\ttsubasa\t%s\n' "$ts_tag" "$ts_port"
+                        fi
+                    fi ;;
                 links)
+                    local matched=0
                     if [ -n "$CLI_TAG" ]; then
-                        jq -e --arg tag "$CLI_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null || return 1
+                        if jq -e --arg tag "$CLI_TAG" '.inbounds[] | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null; then matched=1; fi
+                        if tsubasa_is_tag "$CLI_TAG"; then matched=1; fi
+                        [ "$matched" = 1 ] || return 1
                     fi
                     ip=""
                     IP_LOOKUP_SKIPPED=0
-                    if nodes_need_public_ip "$CLI_TAG"; then get_ip || :; ip=$GLOBAL_IP; fi
+                    if [ -z "$CLI_ADDRESS" ] && nodes_need_public_ip "$CLI_TAG"; then get_ip || :; ip=$GLOBAL_IP; fi
                     if [ "$IP_LOOKUP_SKIPPED" = 1 ]; then
                         printf '[提示] 进程额度不足，已跳过链接生成；请稍后重试，或用 --address 指定地址。\n' >&2
                         return 1
                     fi
                     tags=$(jq -r --arg tag "$CLI_TAG" '.inbounds[] | select($tag == "" or .tag == $tag) | .tag' "$CONFIG_FILE") || return 1
+                    if tsubasa_state_present; then
+                        if [ -z "$CLI_TAG" ] || tsubasa_is_tag "$CLI_TAG"; then
+                            tags="${tags:+${tags}$'\n'}${CLI_TAG:-$(tsubasa_state_tag)}"
+                        fi
+                    fi
                     if [ -n "$tags" ]; then
                         while IFS= read -r tag; do
-                            if [ "$CLI_LINK_FORMAT" = uri ]; then build_share_url "$tag" "$ip" || rc=1
+                            if [ "$CLI_LINK_FORMAT" = uri ]; then
+                                if tsubasa_is_tag "$tag"; then build_tsubasa_link "$tag" "${CLI_ADDRESS:-$ip}" || rc=1
+                                else build_share_url "$tag" "$ip" || rc=1; fi
+                            elif tsubasa_is_tag "$tag"; then
+                                printf '[错误] Tsubasa 仅支持 tsubasa:// URI；请用 yamabiko 导入。\n' >&2
+                                rc=1
                             else build_hy2_client_config "$tag" "$ip" "$CLI_LINK_FORMAT" || rc=1; fi
                         done <<< "$tags"
                     fi
                     return "$rc" ;;
                 delete) del_config ;;
                 hopping) ensure_deps ss || return 1; hopping_configure "$CLI_TAG" "$CLI_HOP_PORTS" "$CLI_HOP_INTERVAL" ;;
-                check) check_kernel_config "$CONFIG_FILE" ;;
-                start|restart) restart_service ;;
-                stop) stop_sing_box_if_present ;;
+                check)
+                    check_kernel_config "$CONFIG_FILE" || rc=1
+                    if tsubasa_state_present; then
+                        tsubasa_load_state || rc=1
+                        if [ "$rc" = 0 ]; then tsubasa_validate_config "$TSUBASA_CONFIG_FILE" 127.0.0.1 || rc=1; fi
+                    fi
+                    return "$rc" ;;
+                start) start_all_services ;;
+                restart) restart_all_services ;;
+                stop) stop_all_services ;;
                 update)
                     ensure_deps curl wget tar gzip sha256sum || return 1
                     version="$CLI_VERSION"
