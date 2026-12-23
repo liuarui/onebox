@@ -2,6 +2,12 @@
 
 本文件记录 OneBox 的正式版本变更。
 
+## [1.0.15] - 2026-12-23
+
+- Select the Tsubasa QUIC camouflage SNI through OneBox's existing SNI preference scan instead of a fixed `www.cloudflare.com` default, reusing region/category/custom-host filters and resource-aware concurrency.
+- Reject `cloudflare.com` and its subdomains for Tsubasa SNI values and candidates; explicit `--sni` still skips the scan, and `--look off` uses no SNI.
+- Re-run the preference scan when changing the camouflage mode or SNI of an existing Tsubasa node, including nodes that stored the previous Cloudflare default.
+
 ## [1.0.14] - 2026-12-23
 
 - Add managed Tsubasa server nodes for yamabiko clients through `onebox add --protocol tsubasa` and menu option 7, with `tsubasa://` link export, list/edit/delete, status/doctor, firewall and uninstall integration.

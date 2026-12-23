@@ -111,14 +111,13 @@ TSUBASA_BIN="/usr/local/lib/onebox/tsubasa-tun"
 TSUBASA_SERVICE="onebox-tsubasa"
 TSUBASA_DEFAULT_VERSION="310.34"
 TSUBASA_DEFAULT_PORT="15300"
-TSUBASA_DEFAULT_SNI="www.cloudflare.com"
 TSUBASA_DEFAULT_TUN_ADDR="10.9.0.1/24"
 ACME_HOME="/var/lib/onebox/acme"
 KNS_STATE_DIR="$CONFIG_DIR/kns"
 KNS_INSTANCES_DIR="$KNS_STATE_DIR/instances"
 KNS_CERTS_DIR="$KNS_STATE_DIR/certs"
 KNS_REQUEST_DIR="/run/onebox/kns/requests"
-ONEBOX_SCRIPT_VERSION="1.0.14"
+ONEBOX_SCRIPT_VERSION="1.0.15"
 KNS_ADAPTER_VERSION="1.8.0"
 DEFAULT_SELF_SNI="www.python.org"
 MENU_RECOVERY_FAILED=76
@@ -3107,6 +3106,15 @@ valid_tun_addr() {
     valid_outbound_dns "$ip"
 }
 
+tsubasa_sni_allowed_host() {
+    local host="${1,,}"
+    valid_host "$host" || return 1
+    case "$host" in
+        cloudflare.com|*.cloudflare.com) return 1 ;;
+    esac
+    return 0
+}
+
 tsubasa_bin_version() {
     local output version
     [ -f "$TSUBASA_BIN" ] && [ ! -L "$TSUBASA_BIN" ] && [ -x "$TSUBASA_BIN" ] || return 1
@@ -3635,7 +3643,10 @@ tsubasa_install_node() {
     valid_tun_addr "$tun_addr" || { printf '[错误] TUN 地址格式无效：%s\n' "$tun_addr" >&2; return 2; }
     case "$transport" in udp|auto) ;; *) printf '[错误] Tsubasa 传输只能是 udp 或 auto。\n' >&2; return 2 ;; esac
     case "$look" in quic|off) ;; *) printf '[错误] Tsubasa 伪装只能是 quic 或 off。\n' >&2; return 2 ;; esac
-    [ "$look" != quic ] || valid_host "$sni" || { printf '[错误] Tsubasa QUIC 伪装域名无效：%s\n' "$sni" >&2; return 2; }
+    [ "$look" != quic ] || tsubasa_sni_allowed_host "$sni" || {
+        printf '[错误] Tsubasa QUIC 伪装域名无效或禁止使用 cloudflare.com：%s\n' "$sni" >&2
+        return 2
+    }
     tsubasa_version_supported "$wanted_version" || { printf '[错误] Tsubasa 版本须为 310.34 或更新版本：%s\n' "$wanted_version" >&2; return 2; }
     [[ "$password" != *$'\n'* && "$password" != *$'\r'* && "$password" != *"'"* && "$password" =~ [^[:space:]] ]] || {
         printf '[错误] Tsubasa 密码不能包含换行或单引号，且不能全为空白。\n' >&2
@@ -3670,7 +3681,7 @@ tsubasa_install_node() {
 
 add_tsubasa_config() {
     local DEF_PORT="$TSUBASA_DEFAULT_PORT" PORT="" input_tag DEF_TAG HOST_NAME raw_hostname
-    local transport="${CLI_TRANSPORT:-udp}" look="${CLI_LOOK:-quic}" sni="${CLI_SNI:-$TSUBASA_DEFAULT_SNI}"
+    local transport="${CLI_TRANSPORT:-udp}" look="${CLI_LOOK:-quic}" sni="${CLI_SNI:-}"
     local tun_addr="${CLI_TUN_ADDR:-$TSUBASA_DEFAULT_TUN_ADDR}" wanted_version="${CLI_TSUBASA_VERSION:-$TSUBASA_DEFAULT_VERSION}"
     local end_port="" advanced
     tsubasa_load_state || return 1
@@ -3724,14 +3735,6 @@ add_tsubasa_config() {
                 look=${look:-quic}
                 case "$look" in quic|off) break ;; *) echo '请输入 quic 或 off。' ;; esac
             done
-            if [ "$look" = quic ]; then
-                while true; do
-                    ask "QUIC 伪装域名 [默认: $TSUBASA_DEFAULT_SNI]: " sni
-                    sni=${sni:-$TSUBASA_DEFAULT_SNI}
-                    if valid_host "$sni"; then break; fi
-                    echo '域名格式无效。'
-                done
-            fi
             ask "UDP 监听端口范围 START-END（最多 64 个端口，回车仅用主端口）: " end_port
             if [ -n "$end_port" ]; then
                 CLI_LISTEN_PORTS="$end_port"
@@ -3761,6 +3764,18 @@ add_tsubasa_config() {
         esac
     fi
     [ -n "$end_port" ] || end_port="$PORT"
+    if [ "$look" = quic ]; then
+        while [ -z "$sni" ] || ! tsubasa_sni_allowed_host "$sni"; do
+            if [ -n "$sni" ]; then
+                printf '[错误] Tsubasa QUIC 伪装禁止使用 cloudflare.com 或无效域名：%s\n' "$sni" >&2
+                [ "$NON_INTERACTIVE" = 0 ] || return 2
+                sni=""
+            fi
+            resolve_reality_sni sni || return $?
+        done
+    else
+        sni=""
+    fi
     local PASS
     PASS=$(get_pass) || return 1
     tsubasa_install_node "$PORT" "$input_tag" "$end_port" "$transport" "$look" "$sni" "$tun_addr" "$wanted_version" "$PASS" || return 1
@@ -4747,17 +4762,11 @@ modify_tsubasa_config() {
                 answer=${answer:-$look}
                 case "$answer" in quic|off) new_look="$answer"; break ;; *) echo '请输入 quic 或 off。' ;; esac
             done
-            if [ "$new_look" = quic ] && [ -z "$new_sni" ]; then new_sni="$TSUBASA_DEFAULT_SNI"; fi
             [ "$new_look" = quic ] || new_sni=""
             ;;
         sni)
             [ "$look" = quic ] || { printf '[错误] 当前伪装模式为 %s，不适用 QUIC 伪装域名。\n' "$look" >&2; return 1; }
-            while true; do
-                ask "QUIC 伪装域名 [当前: $sni]: " answer
-                answer=${answer:-$sni}
-                if valid_host "$answer"; then new_sni="$answer"; break; fi
-                echo '域名格式无效。'
-            done
+            new_sni=""
             ;;
         transport)
             while true; do
@@ -4790,6 +4799,18 @@ modify_tsubasa_config() {
             ;;
         *) return 2 ;;
     esac
+
+    if [ "$new_look" = quic ]; then
+        if [ -n "$new_sni" ] && ! tsubasa_sni_allowed_host "$new_sni"; then
+            printf '[错误] 当前 QUIC 伪装域名不符合新策略，请重新优选：%s\n' "$new_sni" >&2
+            new_sni=""
+        fi
+        while [ -z "$new_sni" ] || ! tsubasa_sni_allowed_host "$new_sni"; do
+            resolve_reality_sni new_sni || return $?
+        done
+    else
+        new_sni=""
+    fi
 
     local new_state
     new_state=$(tsubasa_build_state "$new_tag" "$new_port" "$new_end" "$new_transport" "$new_look" "$new_sni" "$new_tun" "$version") || return 1
@@ -6682,17 +6703,17 @@ add 选项:
   --sni DOMAIN                 指定 Reality 伪装域名或自签证书 SNI
                                Reality 无交互省略时自动优选，失败使用第一个预设
                                自签证书未指定时默认 www.python.org
-                               Tsubasa QUIC 默认 www.cloudflare.com
+                               Tsubasa QUIC 省略时同样自动优选
 Tsubasa / Yamabiko（add --protocol tsubasa，服务端需 Linux TUN）:
   默认                          UDP 15300、多客户端、TCP streams、FEC、网关、QUIC 伪装
-  --sni DOMAIN                 QUIC 握手伪装域名，默认 www.cloudflare.com
+  --sni DOMAIN                 QUIC 握手伪装域名，默认自动优选；禁止 cloudflare.com
   --look quic|off              默认 quic；off 改用密钥混淆
   --transport udp|auto         默认 udp；auto 同时监听 UDP 与 fake-TCP 回退
   --listen-ports START-END     原生多端口寻路，必须以 --port 为起点，最多 64 个端口
   --tun-addr CIDR              默认 10.9.0.1/24；可写 10.9.2.1/24,fd09::1/64
   --tsubasa-version VERSION    默认/最低 310.34，也可用 latest
-                               客户端使用 yamabiko；LXC 需 /dev/net/tun 与网络管理权限
-Reality SNI 自动检测选项（仅 add --protocol reality）:
+                              客户端使用 yamabiko；LXC 需 /dev/net/tun 与网络管理权限
+SNI 自动检测选项（add --protocol reality|tsubasa）:
   --sni-region all|global|us|eu|jp|hk|sg|tw|cn|au|kr（省略时自动识别出口 IP 地区）
   --sni-category all|cdn,cloud,edu
                                默认 all；与地区筛选取交集，地区包含全球通用站
@@ -6900,13 +6921,16 @@ parse_cli() {
             *) die 'add 需要 --protocol reality|hysteria2|tuic|anytls|argo|shadowsocks|tsubasa。' 2 ;;
         esac
         for option in "${used_options[@]}"; do
-            case "$option" in --sni-*) [ "$CLI_PROTOCOL_INDEX" = 1 ] || die "$option 仅适用于 Reality。" 2 ;; esac
+            case "$option" in --sni-*)
+                [ "$CLI_PROTOCOL_INDEX" = 1 ] || [ "$CLI_PROTOCOL_INDEX" = 7 ] ||
+                    die "$option 仅适用于 Reality 或 Tsubasa。" 2 ;;
+            esac
             case "$option" in --hop-*) [ "$CLI_PROTOCOL_INDEX" = 2 ] || die "$option 仅适用于 Hysteria2。" 2 ;; esac
             case "$option" in --look|--tun-addr|--listen-ports|--transport|--tsubasa-version)
                 [ "$CLI_PROTOCOL_INDEX" = 7 ] || die "$option 仅适用于 Tsubasa。" 2 ;; esac
         done
         if [ "$CLI_PROTOCOL_INDEX" = 7 ]; then
-            local tsubasa_end
+            local tsubasa_end tsubasa_host
             if [ -n "$CLI_LISTEN_PORTS" ]; then
                 case "$CLI_LISTEN_PORTS" in
                     "$CLI_PORT"-*) tsubasa_end="${CLI_LISTEN_PORTS##*-}" ;;
@@ -6916,6 +6940,17 @@ parse_cli() {
             fi
             if [ -n "$CLI_PASSWORD" ] && [[ "$CLI_PASSWORD" == *"'"* ]]; then
                 die 'Tsubasa 密码不能包含单引号。' 2
+            fi
+            if [ "$CLI_LOOK" = off ] && [ -n "$CLI_SNI" ]; then
+                die '--look off 时不使用 --sni；请删除该参数或改用 --look quic。' 2
+            fi
+            if [ -n "$CLI_SNI" ]; then
+                tsubasa_sni_allowed_host "$CLI_SNI" || die 'Tsubasa QUIC 伪装禁止使用 cloudflare.com 或其子域名。' 2
+            fi
+            if [ -n "$CLI_SNI_HOSTS" ]; then
+                while IFS= read -r tsubasa_host; do
+                    tsubasa_sni_allowed_host "$tsubasa_host" || die "Tsubasa SNI 候选禁止使用 cloudflare.com：$tsubasa_host" 2
+                done <<< "$CLI_SNI_HOSTS"
             fi
         fi
         if [ "$CLI_PROTOCOL_INDEX" = 1 ] && [ -n "$CLI_SNI" ]; then

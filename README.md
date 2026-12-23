@@ -209,7 +209,7 @@ Shadowsocks 支持 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`2
 
 `add --protocol tsubasa` 使用独立的 `tsubasa-tun` 服务端，并生成 `tsubasa://` 链接供 [Yamabiko 客户端](https://github.com/AFK-in-RL/yamabiko)导入。它不是 sing-box 协议，也不能作为 Clash、Mihomo 或 sing-box 节点导入。
 
-默认配置适合直接开箱使用：UDP `15300`、最多 64 个客户端的共享密码、TUN 网关、TCP streams、FEC、QUIC 握手伪装 `www.cloudflare.com`，TUN 网段 `10.9.0.1/24`。系统只增加一个由 OneBox 管理的 `tsubasa-tun` 进程，不创建 dnsmasq 等额外常驻服务。
+默认配置适合直接开箱使用：UDP `15300`、最多 64 个客户端的共享密码、TUN 网关、TCP streams、FEC、QUIC 握手伪装域名自动优选，TUN 网段 `10.9.0.1/24`。系统只增加一个由 OneBox 管理的 `tsubasa-tun` 进程，不创建 dnsmasq 等额外常驻服务。
 
 ```sh
 # 默认一键部署
@@ -218,7 +218,7 @@ onebox add --protocol tsubasa --tag tsubasa-1 --port 15300
 # 自定义端口范围、伪装与传输
 onebox add --protocol tsubasa --tag tsubasa-1 --port 15300 \
   --listen-ports 15300-15307 --look quic \
-  --sni www.cloudflare.com --transport auto \
+  --sni-region jp --transport auto \
   --tun-addr 10.9.0.1/24 --tsubasa-version 310.34
 
 # 导入 yamabiko 的正式链接
@@ -238,10 +238,12 @@ onebox delete --tag tsubasa-1 --yes
 | `--port` | `15300` | 主 UDP 端口 |
 | `--listen-ports START-END` | 主端口 | 原生多端口寻路，必须以主端口为起点，最多 64 个端口；客户端自动发现，不使用 nft 重定向 |
 | `--look` | `quic` | `quic` 或 `off`；关闭后使用密钥混淆 |
-| `--sni` | `www.cloudflare.com` | 仅 QUIC 模式使用 |
+| `--sni` | 自动优选 | 仅 QUIC 模式使用；显式指定会跳过检测 |
 | `--transport` | `udp` | `auto` 同时监听 UDP 与 fake-TCP，客户端可自动回退 |
 | `--tun-addr` | `10.9.0.1/24` | IPv4 TUN 网段；可附加 IPv6 第二网段，如 `10.9.2.1/24,fd09::1/64` |
 | `--tsubasa-version` | `310.34` | 最低 `310.34`，也可用 `latest` |
+
+QUIC 伪装复用 OneBox 的 SNI 优选：省略 `--sni` 时按出口 IP 地区扫描候选，短证书链优先、同组按耗时排名，失败时回退到预设列表。可用 `--sni-region`、`--sni-category`、`--sni-hosts`、`--sni-jobs`、`--sni-samples`、`--sni-timeout` 调整，含义与 Reality 相同；`--look off` 不使用 SNI。`cloudflare.com` 及其子域名被拒绝，不使用 `www.cloudflare.com` 伪装。旧版本保存过 Cloudflare SNI 的节点，在「更改节点」中重新选择伪装域名时会自动重新优选。
 
 默认固定 `310.34`，因为 OneBox 使用该版本起正式提供的 `tsubasa-tun -link` 生成链接。服务端监听端口范围由客户端自动寻路；不要手工添加附件旧脚本里的非标准 `hop=` 查询参数。Yamabiko 的正式流程是导入 `tsubasa://` 链接或订阅，并在启动日志中确认出现 `the exit takes streams`。
 
